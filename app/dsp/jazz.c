@@ -1,0 +1,892 @@
+/* SPDX-License-Identifier: MPL-2.0
+ * Copyright (C) 2026 Seth Graves; built on fm1-base by Charles Vestal */
+/* The ambient jazz engine (jazz.h). Figures in seconds and levels are the browser sketch's, so the two sound alike;
+ * the echo and the room are MELLO's (fm1-dream tape/dsp/tape.c). */
+#include "jazz.h"
+#include "fastmath.h"
+
+#if defined PLAT_HOST
+#define AJ_POOL
+#else
+#define AJ_POOL __attribute__((section(".pool")))
+#endif
+
+volatile aj_cfg_t aj_cfg = {0.35f, 0.60f, 0.35f, 0.45f, 0.30f, 0.70f, AJ_RHODES, 2};
+volatile uint8_t aj_voices;
+volatile float aj_peak;
+volatile uint32_t aj_limited, aj_shed_n;
+
+/* ------------------------------------------------------------- helpers --- */
+static uint32_t rng = 0x2545F491u;
+static inline uint32_t rnd(void)
+{
+    rng ^= rng << 13;
+    rng ^= rng >> 17;
+    rng ^= rng << 5;
+    return rng;
+}
+static inline float rndf(void) { return (float)(rnd() >> 8) * (1.0f / 16777216.0f); }   /* 0..1 */
+static inline float rnds(void) { return rndf() * 2.0f - 1.0f; }                         /* -1..1 */
+/* sine of a phase in [0, 1) */
+static inline float sin01(float ph) { return fm_sin_pi((ph < 0.5f ? ph : ph - 1.0f) * 6.2831853f); }
+/* a cheap sine (a corrected parabola): for modulators and quiet partials */
+static inline float psin01(float ph)
+{
+    float x = ph < 0.5f ? ph : ph - 1.0f, y = 8.0f * x - 16.0f * x * fm_fabsf(x);
+    return y * (0.775f + 0.225f * fm_fabsf(y));
+}
+static inline float tri01(float ph) { return 4.0f * fm_fabsf(ph - 0.5f) - 1.0f; }
+static inline float wrap1(float p) { return p >= 1.0f ? p - 1.0f : p < 0.0f ? p + 1.0f : p; }
+static float mtof(float m) { return 440.0f * fm_exp2f((m - 69.0f) * (1.0f / 12.0f)); }
+/* the per-sample factor of an exponential ramp from a to b over s seconds (Web Audio's exponentialRampToValueAtTime) */
+static float ramp_k(float a, float b, float s) { return fm_exp2f(fm_log2f(b / a) / (fm_maxf(s, 0.001f) * AJ_SR)); }
+/* the per-sample step toward a target with time constant s (setTargetAtTime) */
+static float tau_k(float s) { return 1.0f - fm_exp2f(-1.442695f / (fm_maxf(s, 0.001f) * AJ_SR)); }
+static float tanw(float hz) { float w = 3.1415927f * fm_minf(hz, 18000.0f) / AJ_SR; return fm_sinf(w) / fm_cosf(w); }
+static inline float blep(float t, float dt)    /* polyBLEP: a saw's step, rounded */
+{
+    if (t < dt) {
+        t /= dt;
+        return t + t - t * t - 1.0f;
+    }
+    if (t > 1.0f - dt) {
+        t = (t - 1.0f) / dt;
+        return t * t + t + t + 1.0f;
+    }
+    return 0.0f;
+}
+/* a state-variable filter (Simper's): g = tan(pi fc / sr), k = 1/Q; low and band out */
+typedef struct { float a, b; } svf_t;
+static inline void svf(svf_t *s, float x, float g, float k, float *lo, float *bp)
+{
+    float a1 = 1.0f / (1.0f + g * (g + k)), v3 = x - s->b, v1 = a1 * s->a + g * a1 * v3, v2 = s->b + g * v1;
+    s->a = 2.0f * v1 - s->a;
+    s->b = 2.0f * v2 - s->b;
+    *lo = v2;
+    *bp = v1;
+}
+
+/* ---------------------------------------------------------- the queue --- */
+enum { EV_CHORD = 1, EV_FADE, EV_MEL_ON, EV_MEL_OFF };
+typedef struct {
+    uint8_t type, n, id, voice, restrike, note;
+    int8_t bass;
+    uint8_t notes[AJ_MAXCH];
+    float vel;
+} ev_t;
+#define NQ 32u
+static ev_t q[NQ];
+static volatile uint32_t q_w, q_r;
+static void q_put(const ev_t *e)
+{
+    uint32_t w = q_w;
+    if (w - q_r >= NQ)
+        return;
+    q[w % NQ] = *e;
+    q_w = w + 1u;
+}
+void aj_chord(const uint8_t *notes, int n, int bass, float vel, int restrike)
+{
+    ev_t e = {0};
+    int i;
+    e.type = EV_CHORD;
+    e.n = (uint8_t)(n > AJ_MAXCH ? AJ_MAXCH : n);
+    for (i = 0; i < e.n; i++)
+        e.notes[i] = notes[i];
+    e.bass = (int8_t)bass;
+    e.vel = vel;
+    e.restrike = (uint8_t)restrike;
+    q_put(&e);
+}
+void aj_fade(void)
+{
+    ev_t e = {0};
+    e.type = EV_FADE;
+    q_put(&e);
+}
+void aj_mel_on(int id, int note, int voice, float vel)
+{
+    ev_t e = {0};
+    e.type = EV_MEL_ON;
+    e.id = (uint8_t)id;
+    e.note = (uint8_t)note;
+    e.voice = (uint8_t)voice;
+    e.vel = vel;
+    q_put(&e);
+}
+void aj_mel_off(int id)
+{
+    ev_t e = {0};
+    e.type = EV_MEL_OFF;
+    e.id = (uint8_t)id;
+    q_put(&e);
+}
+
+/* the knobs as the sketch reads them, worked out once a block */
+static float k_atk, k_rel;               /* atk(): the attack, s; rel(): the release, s */
+
+/* ------------------------------------------------- the electric piano --- */
+/* The sketch's epiano(): a sine carrier phase-modulated by a sine (1 : 1, or 3.5 : 1 for vibes) whose index falls
+ * away (the bark of the attack), a tine partial at 7 (9.2) times the note that rings for 0.3 s, and an envelope that
+ * swells in over BLOOM's attack and settles to 30 % (12 %) over 5 s (4 s). */
+enum { ST_WAIT, ST_ATT, ST_DEC, ST_HOLD, ST_REL, ST_OFF };
+#define NEP 20
+typedef struct {
+    uint8_t st, mel, want_off, id;
+    uint32_t wait, n, age, minlen, start;
+    float ph, inc, mph, minc, tph, tinc;
+    float idx, idx_k, tine, tine_k;
+    uint32_t idx_n, tine_n;
+    float env, k;                        /* level, its per-sample factor in this stage */
+    float pk, sus, dec_s;
+} ep_t;
+static ep_t ep[NEP];
+static uint32_t vclock;
+
+static ep_t *ep_free(void)
+{
+    int i, pick = 0;
+    float low = 1e9f;
+    for (i = 0; i < NEP; i++)
+        if (ep[i].st == ST_OFF)
+            return &ep[i];
+    for (i = 0; i < NEP; i++) {          /* the quietest of those letting go, else the oldest */
+        float s = ep[i].st == ST_REL ? ep[i].env : 1.0f + (float)(vclock - ep[i].start) * -1e-6f;
+        if (s < low) {
+            low = s;
+            pick = i;
+        }
+    }
+    return &ep[pick];
+}
+
+static void ep_on(int note, float vel, int vibes, int mel, int id, float delay_s)
+{
+    ep_t *v = ep_free();
+    float f = mtof((float)note), r = vibes ? 3.5f : 1.0f, t;
+    v->st = delay_s > 0.0f ? ST_WAIT : ST_ATT;
+    v->wait = (uint32_t)(delay_s * AJ_SR);
+    v->mel = (uint8_t)mel;
+    v->id = (uint8_t)id;
+    v->want_off = 0;
+    v->age = 0;
+    v->start = ++vclock;
+    v->minlen = (uint32_t)((k_atk + 0.7f) * AJ_SR);
+    v->ph = v->mph = v->tph = 0.0f;
+    v->inc = f / AJ_SR;
+    v->minc = f * r / AJ_SR;
+    t = f * (vibes ? 9.2f : 7.0f) / AJ_SR;
+    v->tinc = t < 0.45f ? t : 0.0f;      /* past Nyquist: no tine */
+    /* the index: the sketch's deviation f x 2.4 (1.1) x vel, down to f x 0.12 over 1.8 s (0.5 s), as a PM index */
+    v->idx = (vibes ? 1.1f : 2.4f) * vel / r;
+    {
+        float end = 0.12f / r;
+        if (end > v->idx)
+            end = v->idx;
+        t = vibes ? 0.5f : 1.8f;
+        v->idx_k = ramp_k(v->idx + 1e-6f, end + 1e-6f, t);
+        v->idx_n = (uint32_t)(t * AJ_SR);
+    }
+    v->tine = 0.09f * vel * (1.0f - aj_cfg.bloom);
+    v->tine_k = ramp_k(1.0f, 0.0001f, 0.3f);
+    v->tine_n = (uint32_t)(0.3f * AJ_SR);
+    v->pk = 0.1f * vel;
+    v->sus = vibes ? 0.12f : 0.3f;
+    v->dec_s = vibes ? 4.0f : 5.0f;
+    v->env = 0.0001f;
+    v->k = ramp_k(0.0001f, v->pk, k_atk);
+    v->n = (uint32_t)(k_atk * AJ_SR);
+}
+
+static void ep_release(ep_t *v, float s)
+{
+    if (v->st == ST_OFF || v->st == ST_REL)
+        return;
+    if (v->st == ST_WAIT) {              /* never started */
+        v->st = ST_OFF;
+        return;
+    }
+    v->st = ST_REL;
+    v->k = ramp_k(fm_maxf(v->env, 0.0001f), 0.0001f, s);
+    v->n = (uint32_t)(s * AJ_SR) + 1u;
+}
+
+static inline float ep_tick(ep_t *v)
+{
+    float p, x;
+    if (v->st == ST_WAIT) {
+        if (v->wait) {
+            v->wait--;
+            return 0.0f;
+        }
+        v->st = ST_ATT;
+    }
+    v->age++;
+    v->env *= v->k;
+    if (v->n && !--v->n) {               /* the stage's end */
+        if (v->st == ST_ATT) {
+            v->env = v->pk;
+            v->st = ST_DEC;
+            v->k = ramp_k(v->pk, v->pk * v->sus, v->dec_s);
+            v->n = (uint32_t)(v->dec_s * AJ_SR);
+        } else if (v->st == ST_DEC) {
+            v->st = ST_HOLD;
+            v->k = 1.0f;
+        } else if (v->st == ST_REL) {
+            v->st = ST_OFF;
+            return 0.0f;
+        }
+    }
+    if (v->idx_n) {
+        v->idx *= v->idx_k;
+        v->idx_n--;
+    }
+    v->ph = wrap1(v->ph + v->inc);
+    v->mph = wrap1(v->mph + v->minc);
+    p = wrap1(v->ph + v->idx * 0.15915494f * psin01(v->mph));
+    x = sin01(p);
+    if (v->tine_n && v->tinc > 0.0f) {
+        v->tph = wrap1(v->tph + v->tinc);
+        x += psin01(v->tph) * v->tine;
+        v->tine *= v->tine_k;
+        v->tine_n--;
+    }
+    return x * v->env;
+}
+
+/* ------------------------------------------------------------- breath --- */
+/* The sketch's breath(): a saw through a low-pass that opens as the note speaks, a sine body, a harmonizer shadow an
+ * octave and a fifth below (triangles), breath noise in a band at the octave; every pitched part scooping up from
+ * 140 cents flat, a vibrato that fades in over 1.4 s, so only held notes get it. */
+#define NBR 4
+typedef struct {
+    uint8_t st, want_off, id;
+    uint32_t age, minlen, start, n;
+    float f, det, vph, inc;              /* inc: the pitch's ratio now, per sample (base 1) */
+    float ps, pb, p1, p2;
+    svf_t lp, bp;
+    float lp_hz, lp_end, lp_step, glp, gbp, nz, nz_k;
+    uint32_t nz_n;
+    float env, k, pk;
+    uint8_t nz_st;
+} br_t;
+static br_t br[NBR];
+
+static void br_on(int note, float vel, int id)
+{
+    int i, pick = 0;
+    uint32_t old = 0xFFFFFFFFu;
+    br_t *v;
+    float a = 0.12f + k_atk * 0.8f;
+    for (i = 0; i < NBR; i++) {
+        if (br[i].st == ST_OFF) {
+            pick = i;
+            break;
+        }
+        if (br[i].start < old) {
+            old = br[i].start;
+            pick = i;
+        }
+    }
+    v = &br[pick];
+    v->st = ST_ATT;
+    v->want_off = 0;
+    v->id = (uint8_t)id;
+    v->age = 0;
+    v->start = ++vclock;
+    v->minlen = (uint32_t)((a + 0.7f) * AJ_SR);
+    v->f = mtof((float)note);
+    v->det = -140.0f;
+    v->vph = 0.0f;
+    v->inc = fm_exp2f(-140.0f / 1200.0f);
+    v->ps = v->pb = v->p1 = v->p2 = 0.0f;
+    v->lp.a = v->lp.b = v->bp.a = v->bp.b = 0.0f;
+    v->lp_hz = v->f * 1.2f;
+    v->lp_end = v->f * (2.2f + vel * 2.0f);
+    v->lp_step = (v->lp_end - v->lp_hz) / ((a + 0.2f) * AJ_SR);
+    v->glp = tanw(v->lp_hz);
+    v->gbp = tanw(v->f * 2.0f);
+    v->nz = 0.0001f;
+    v->nz_st = 0;
+    v->nz_k = ramp_k(0.0001f, 0.9f, 0.06f);
+    v->nz_n = (uint32_t)(0.06f * AJ_SR);
+    v->pk = 0.09f * vel;
+    v->env = 0.0001f;
+    v->k = ramp_k(0.0001f, v->pk, a);
+    v->n = (uint32_t)(a * AJ_SR);
+}
+
+static void br_release(br_t *v)
+{
+    float s = 0.9f + aj_cfg.space * 2.2f;
+    if (v->st == ST_OFF || v->st == ST_REL)
+        return;
+    v->st = ST_REL;
+    v->k = ramp_k(fm_maxf(v->env, 0.0001f), 0.0001f, s);
+    v->n = (uint32_t)(s * AJ_SR) + 1u;
+}
+
+/* once a block: the scoop, the vibrato, the filter's cutoff; returns the pitch ratio to glide to */
+static float br_block(br_t *v, float dt, float k_scoop)
+{
+    float vib;
+    if ((float)v->age > 0.02f * AJ_SR)
+        v->det += (0.0f - v->det) * k_scoop;
+    v->vph = wrap1(v->vph + 4.6f * dt);
+    if (v->lp_hz < v->lp_end) {          /* the filter opens as the note speaks (linear, as the sketch's) */
+        v->lp_hz = fm_minf(v->lp_hz + v->lp_step * dt * AJ_SR, v->lp_end);
+        v->glp = tanw(v->lp_hz);
+    }
+    vib = fm_minf((float)v->age / (1.4f * AJ_SR), 1.0f) * 14.0f;
+    return fm_exp2f((v->det + vib * sin01(v->vph)) * (1.0f / 1200.0f));
+}
+
+static inline float br_tick(br_t *v, float ratio_step, float k_sus)
+{
+    float x, lo, bp, f, dt, s;
+    v->age++;
+    /* the envelope: up over the attack, then easing to 75 % (setTarget, 1.5 s), or letting go */
+    if (v->st == ST_ATT) {
+        v->env *= v->k;
+        if (!--v->n) {
+            v->env = v->pk;
+            v->st = ST_HOLD;
+        }
+    } else if (v->st == ST_HOLD) {
+        v->env += (v->pk * 0.75f - v->env) * k_sus;
+    } else if (v->st == ST_REL) {
+        v->env *= v->k;
+        if (!--v->n) {
+            v->st = ST_OFF;
+            return 0.0f;
+        }
+    }
+    v->inc += ratio_step;
+    f = v->f * v->inc;
+    dt = f / AJ_SR;
+    v->ps = wrap1(v->ps + dt);
+    v->pb = wrap1(v->pb + dt);
+    v->p1 = wrap1(v->p1 + dt * 0.5f);
+    v->p2 = wrap1(v->p2 + dt * 0.6666667f);
+    s = 2.0f * v->ps - 1.0f - blep(v->ps, dt);
+    svf(&v->lp, s, v->glp, 1.4142f, &lo, &bp);
+    x = lo * 0.45f + sin01(v->pb) * 0.7f + tri01(v->p1) * 0.22f + tri01(v->p2) * 0.12f;
+    /* the breath: noise in a band (Q 6) at the octave, puffing in, then settling */
+    if (v->nz_n) {
+        v->nz *= v->nz_k;
+        if (!--v->nz_n && !v->nz_st) {
+            v->nz_st = 1;
+            v->nz_k = ramp_k(0.9f, 0.35f, 0.44f);
+            v->nz_n = (uint32_t)(0.44f * AJ_SR);
+        }
+    }
+    svf(&v->bp, rnds(), v->gbp, 0.16667f, &lo, &bp);
+    x += bp * 0.16667f * v->nz;
+    return x * v->env;
+}
+
+/* ------------------------------------------------------- pad and bass --- */
+/* the sketch's pad(): two triangles per chord note, 7 cents either side, through a 1.1 kHz low-pass, swelling in;
+ * HAZE its level (here it follows the knob live). bass(): a sine and a quiet triangle on the root. */
+#define NPAD 3
+typedef struct {
+    uint8_t st, n;
+    uint32_t cnt;
+    float ph[2 * AJ_MAXCH], inc[2 * AJ_MAXCH];
+    svf_t lp;
+    float env, k;
+} pad_t;
+static pad_t pad[NPAD];
+typedef struct {
+    uint8_t st;
+    uint32_t cnt;
+    float ph, inc, env, k;
+} bass_t;
+static bass_t bass[NPAD];
+static float g_pad;
+
+static void pad_on(const uint8_t *notes, int n, float s_att)
+{
+    int i, pick = 0;
+    pad_t *p;
+    for (i = 0; i < NPAD; i++)
+        if (pad[i].st == ST_OFF) {
+            pick = i;
+            break;
+        } else if (pad[i].st == ST_REL && (pad[pick].st != ST_REL || pad[i].env < pad[pick].env)) {
+            pick = i;
+        }
+    p = &pad[pick];
+    p->n = (uint8_t)n;
+    for (i = 0; i < n; i++) {
+        float f = mtof((float)notes[i]);
+        p->inc[2 * i] = f * fm_exp2f(-7.0f / 1200.0f) / AJ_SR;
+        p->inc[2 * i + 1] = f * fm_exp2f(7.0f / 1200.0f) / AJ_SR;
+        p->ph[2 * i] = rndf();
+        p->ph[2 * i + 1] = rndf();
+    }
+    p->lp.a = p->lp.b = 0.0f;
+    p->st = ST_ATT;
+    p->env = 0.006f;                     /* (the sketch's .0001 against its usual level) */
+    p->k = ramp_k(0.006f, 1.0f, s_att);
+    p->cnt = (uint32_t)(s_att * AJ_SR);
+}
+static void bass_on(int note, float s_att)
+{
+    int i, pick = 0;
+    for (i = 0; i < NPAD; i++)
+        if (bass[i].st == ST_OFF) {
+            pick = i;
+            break;
+        } else if (bass[i].st == ST_REL && (bass[pick].st != ST_REL || bass[i].env < bass[pick].env)) {
+            pick = i;
+        }
+    bass[pick].st = ST_ATT;
+    bass[pick].ph = 0.0f;
+    bass[pick].inc = mtof((float)note) / AJ_SR;
+    bass[pick].env = 0.0001f;
+    bass[pick].k = ramp_k(0.0001f, 0.2f, s_att);
+    bass[pick].cnt = (uint32_t)(s_att * AJ_SR);
+}
+static void pb_release(uint8_t *st, float *env, float *k, uint32_t *cnt, float s, float floor)
+{
+    if (*st == ST_OFF || *st == ST_REL)
+        return;
+    *st = ST_REL;
+    *k = ramp_k(fm_maxf(*env, floor), floor, s);
+    *cnt = (uint32_t)(s * AJ_SR) + 1u;
+}
+/* a stage that ran out: the attack holds its level, the release ends */
+static inline void pb_step(uint8_t *st, float *env, float *k, uint32_t *cnt)
+{
+    *env *= *k;
+    if (*cnt && !--*cnt) {
+        if (*st == ST_ATT) {
+            *st = ST_HOLD;
+            *k = 1.0f;
+        } else if (*st == ST_REL) {
+            *st = ST_OFF;
+        }
+    }
+}
+
+/* -------------------------------------------------------------- drone --- */
+/* The sketch's buildDrone(): four saws (the root twice, 4 cents either side, the fifth, the octave 3 cents up) two
+ * octaves under middle C, through a resonant low-pass at 520 Hz that drifts by 260 Hz over 14 s. A new key fades the
+ * old drone out (0.8 s) and the new one in (1.5 s). */
+typedef struct {
+    float ph[4], inc[4], g, gt;
+    svf_t lp;
+    uint8_t on, root;
+} drone_t;
+static drone_t drn[2];
+static int drn_cur = -1;
+static float drn_lfo, g_drone;
+
+static void drone_start(int root)
+{
+    static const float DET[4] = {-4.0f, 4.0f, 0.0f, 3.0f}, SEMI[4] = {0.0f, 0.0f, 7.0f, 12.0f};
+    int i, nx = drn_cur < 0 ? 0 : 1 - drn_cur;
+    drone_t *d = &drn[nx];
+    if (drn_cur >= 0)
+        drn[drn_cur].gt = 0.0f;
+    for (i = 0; i < 4; i++) {
+        d->inc[i] = mtof(36.0f + (float)root + SEMI[i] + DET[i] * 0.01f) / AJ_SR;
+        d->ph[i] = rndf();
+    }
+    d->lp.a = d->lp.b = 0.0f;
+    d->g = 0.0f;
+    d->gt = 1.0f;
+    d->on = 1;
+    d->root = (uint8_t)root;
+    drn_cur = nx;
+}
+
+/* ------------------------------------------------- the echo (MELLO's) --- */
+/* A feedback echo: 16-bit at 14.7 kHz, each repeat darker (2.2 kHz) */
+#define EN 16384u
+#define EDIV 3u
+static int16_t ebuf[EN] AJ_POOL;
+static uint32_t ew, esub;
+static float eacc, eold, enew, ed = 7644.0f, elp, ehp;
+
+static inline float echo_tick(float in, float time_s, float fb, float a_tone)
+{
+    float t;
+    eacc += in;
+    if (++esub >= EDIV) {
+        float x = eacc * (1.0f / (float)EDIV), p, f, y, target = fm_clampf(time_s, 0.05f, 1.1f) * (AJ_SR / EDIV);
+        int32_t i;
+        esub = 0;
+        eacc = 0.0f;
+        ed += (target - ed) * 0.0004f;
+        p = (float)ew - ed;
+        if (p < 0.0f)
+            p += (float)EN;
+        i = (int32_t)p;
+        f = p - (float)i;
+        {
+            float a = (float)ebuf[(uint32_t)i & (EN - 1u)], b = (float)ebuf[(uint32_t)(i + 1) & (EN - 1u)];
+            y = (a + (b - a) * f) * (1.0f / 32767.0f);
+        }
+        elp += (y - elp) * a_tone;
+        ehp += (elp - ehp) * 0.01f;
+        y = elp - ehp;
+        ebuf[ew] = (int16_t)(fm_clampf(x + y * fb, -1.0f, 1.0f) * 32767.0f);
+        ew = (ew + 1u) & (EN - 1u);
+        eold = enew;
+        enew = y;
+    }
+    t = (float)esub * (1.0f / (float)EDIV);
+    return eold + (enew - eold) * t;
+}
+
+/* ------------------------------------------------- the room (MELLO's) --- */
+/* four delay lines mixed by a Hadamard matrix (an FDN), 16-bit, two diffusers in front; longer and darker than
+ * MELLO's, after the sketch's 7 s hall */
+#define RV_SCALE 16384.0f
+static const uint16_t RV_LEN[4] = {1693, 2029, 2459, 2879};
+static int16_t rv_buf[1693 + 2029 + 2459 + 2879] AJ_POOL;
+static int16_t *rv_line[4];
+static uint32_t rv_pos[4];
+static float rv_lp[4], ap1[142], ap2[379], ap3[557];
+static uint32_t ap1_p, ap2_p, ap3_p;
+
+static inline float allpass(float *b, uint32_t len, uint32_t *p, float x, float g)
+{
+    float d = b[*p], y = d - g * x;
+    b[*p] = x + g * y;
+    if (++*p >= len)
+        *p = 0;
+    return y;
+}
+
+static inline void room(float in, float fb, float damp, float *l, float *r)
+{
+    float o[4], m[4];
+    int i;
+    in = allpass(ap1, 142, &ap1_p, in, 0.6f);
+    in = allpass(ap2, 379, &ap2_p, in, 0.6f);
+    in = allpass(ap3, 557, &ap3_p, in, 0.5f);
+    for (i = 0; i < 4; i++)
+        o[i] = (float)rv_line[i][rv_pos[i]] * (1.0f / RV_SCALE);
+    m[0] = 0.5f * (o[0] + o[1] + o[2] + o[3]);
+    m[1] = 0.5f * (o[0] - o[1] + o[2] - o[3]);
+    m[2] = 0.5f * (o[0] + o[1] - o[2] - o[3]);
+    m[3] = 0.5f * (o[0] - o[1] - o[2] + o[3]);
+    for (i = 0; i < 4; i++) {
+        float v;
+        rv_lp[i] += (m[i] * fb - rv_lp[i]) * damp;
+        v = fm_clampf(rv_lp[i] + in * 0.5f, -1.9f, 1.9f);
+        rv_line[i][rv_pos[i]] = (int16_t)(v * RV_SCALE);
+        if (++rv_pos[i] >= RV_LEN[i])
+            rv_pos[i] = 0;
+    }
+    *l = o[0] + 0.6f * o[2];
+    *r = o[1] + 0.6f * o[3];
+}
+
+/* ---------------------------------------------------- the tape's wow --- */
+#define DL 2048u
+static int16_t tape_l[DL] AJ_POOL, tape_r[DL] AJ_POOL;
+static uint32_t tw;
+static inline float tape_read(const int16_t *t, float d)
+{
+    float p = (float)tw - d, f;
+    int32_t i;
+    if (p < 0.0f)
+        p += (float)DL;
+    i = (int32_t)p;
+    f = p - (float)i;
+    {
+        float a = (float)t[i & (DL - 1u)], b = (float)t[(i + 1) & (DL - 1u)];
+        return (a + (b - a) * f) * (1.0f / 16383.0f);
+    }
+}
+
+/* ----------------------------------------------------------- the render --- */
+static float trem_ph, wow_ph, g_tlp = 13000.0f, hiss_lp[2], cmp_env, cmp_g = 1.0f, lim_env, gain_now;
+static float g_space, g_tape, g_mel;
+static svf_t tlp[2];
+#define LIM_T 0.89f                      /* the limiter: nothing past -1 dB */
+
+void aj_init(void)
+{
+    int i;
+    for (i = 0; i < NEP; i++)
+        ep[i].st = ST_OFF;
+    for (i = 0; i < NBR; i++)
+        br[i].st = ST_OFF;
+    for (i = 0; i < NPAD; i++)
+        pad[i].st = bass[i].st = ST_OFF;
+    rv_line[0] = rv_buf;
+    for (i = 1; i < 4; i++)
+        rv_line[i] = rv_line[i - 1] + RV_LEN[i - 1];
+    g_space = aj_cfg.space;
+    g_tape = aj_cfg.tape;
+    g_mel = aj_cfg.mel;
+}
+
+void aj_panic(void) { gain_now = 0.0f; }
+
+void aj_shed(void)                       /* the four quietest voices letting go, then any pad letting go */
+{
+    int n, i;
+    for (n = 0; n < 4; n++) {
+        int pick = -1;
+        for (i = 0; i < NEP; i++)
+            if (ep[i].st == ST_REL && (pick < 0 || ep[i].env < ep[pick].env))
+                pick = i;
+        if (pick < 0)
+            break;
+        ep[pick].st = ST_OFF;
+        aj_shed_n++;
+    }
+    for (i = 0; i < NBR; i++)
+        if (br[i].st == ST_REL && br[i].env < 0.01f) {
+            br[i].st = ST_OFF;
+            aj_shed_n++;
+        }
+    for (i = 0; i < NPAD; i++)
+        if (pad[i].st == ST_REL && pad[i].env < 0.3f) {
+            pad[i].st = ST_OFF;
+            aj_shed_n++;
+        }
+}
+
+static void events(void)
+{
+    int i;
+    while (q_r != q_w) {
+        const ev_t *e = &q[q_r % NQ];
+        if (e->type == EV_CHORD || e->type == EV_FADE) {
+            int rs = e->type == EV_CHORD && e->restrike;
+            float r = rs ? 0.35f : k_rel;
+            for (i = 0; i < NEP; i++)
+                if (!ep[i].mel)
+                    ep_release(&ep[i], r);
+            for (i = 0; i < NPAD; i++) {
+                pb_release(&pad[i].st, &pad[i].env, &pad[i].k, &pad[i].cnt, rs ? 0.35f : k_rel + 1.0f, 0.006f);
+                pb_release(&bass[i].st, &bass[i].env, &bass[i].k, &bass[i].cnt, r, 0.0001f);
+            }
+            if (e->type == EV_CHORD) {
+                for (i = 0; i < e->n; i++)
+                    ep_on(e->notes[i], e->vel * (0.85f + rndf() * 0.15f), aj_cfg.chord_voice == AJ_VIBES, 0, 0,
+                          0.02f + (float)i * 0.022f);
+                pad_on(e->notes, e->n, 1.2f + k_atk * 1.5f);
+                if (e->bass >= 0)
+                    bass_on(e->bass, 0.25f + k_atk);
+            }
+        } else if (e->type == EV_MEL_ON) {
+            for (i = 0; i < NEP; i++)    /* the same key again: the last one lets go */
+                if (ep[i].mel && ep[i].id == e->id && ep[i].st != ST_REL)
+                    ep_release(&ep[i], k_rel);
+            for (i = 0; i < NBR; i++)
+                if (br[i].id == e->id && br[i].st != ST_OFF)
+                    br_release(&br[i]);
+            if (e->voice == AJ_BREATH)
+                br_on(e->note - 12, e->vel, e->id);
+            else
+                ep_on(e->note, e->vel, e->voice == AJ_VIBES, 1, e->id, 0.01f);
+        } else if (e->type == EV_MEL_OFF) {
+            for (i = 0; i < NEP; i++)
+                if (ep[i].mel && ep[i].id == e->id && ep[i].st != ST_OFF && ep[i].st != ST_REL)
+                    ep[i].want_off = 1;
+            for (i = 0; i < NBR; i++)
+                if (br[i].id == e->id && br[i].st != ST_OFF && br[i].st != ST_REL)
+                    br[i].want_off = 1;
+        }
+        q_r++;
+    }
+}
+
+void aj_render(int32_t *lr, uint32_t n, float gain)
+{
+    const aj_cfg_t c = aj_cfg;
+    uint32_t i, k;
+    float dt = (float)n / AJ_SR, inv = 1.0f / (float)n, br_step[NBR], k_scoop = tau_k(0.07f) * (float)n,
+          k_sus = tau_k(1.5f), pk = 0.0f, t_ang, a_l, a_r, b_l, b_r, glp, k_hold = tau_k(0.2f) * (float)n;
+    float a_tone, fb = 0.93f, damp, dry, revg, echog, drone_lfo_hz;
+    int nv = 0, limited = 0;
+
+    k_atk = 0.006f + c.bloom * c.bloom * 3.2f;
+    k_rel = 1.2f + c.space * 3.0f;
+    events();
+    if (drn_cur < 0 || drn[drn_cur].root != c.drone_root)
+        drone_start(c.drone_root);
+    /* the knobs, glided once a block (the sketch's setTargetAtTime .2 s) */
+    g_space += (c.space - g_space) * k_hold;
+    g_tape += (c.tape - g_tape) * k_hold;
+    g_mel += (c.mel - g_mel) * fm_minf(tau_k(0.1f) * (float)n, 1.0f);
+    g_pad = c.haze * 0.035f;
+    g_drone += (c.drone * 0.09f - g_drone) * fm_minf(tau_k(0.6f) * (float)n, 1.0f);
+    dry = 1.0f - g_space * 0.45f;
+    revg = g_space * 0.9f;
+    echog = g_space * 0.3f;
+    damp = 1.0f - fm_exp2f(-6.2831853f * 1.442695f * 4200.0f / AJ_SR);
+    a_tone = fm_minf((1.0f - fm_exp2f(-6.2831853f * 1.442695f * 2200.0f / AJ_SR)) * 3.0f, 1.0f);
+    g_tlp += ((13000.0f - g_tape * 9500.0f) - g_tlp) * 0.2f;
+    glp = tanw(g_tlp);
+
+    /* melody notes asked off: let go once they have played their minimum */
+    for (k = 0; k < NEP; k++)
+        if (ep[k].want_off && ep[k].age >= ep[k].minlen) {
+            ep[k].want_off = 0;
+            ep_release(&ep[k], k_rel);
+        }
+    for (k = 0; k < NBR; k++) {
+        if (br[k].want_off && br[k].age >= br[k].minlen) {
+            br[k].want_off = 0;
+            br_release(&br[k]);
+        }
+        if (br[k].st != ST_OFF) {        /* the pitch: glide each sample to where this block's should end */
+            float to = br_block(&br[k], dt, fm_minf(k_scoop, 1.0f));
+            br_step[k] = (to - br[k].inc) * inv;
+        }
+    }
+    /* the tremolo: a stereo pan at 2.8 Hz, 0.35 deep, equal power, interpolated over the block */
+    t_ang = (0.35f * sin01(trem_ph) + 1.0f) * 0.78539816f;
+    a_l = fm_cosf(t_ang);
+    a_r = fm_sinf(t_ang);
+    trem_ph = wrap1(trem_ph + 2.8f * dt);
+    t_ang = (0.35f * sin01(trem_ph) + 1.0f) * 0.78539816f;
+    b_l = (fm_cosf(t_ang) - a_l) * inv;
+    b_r = (fm_sinf(t_ang) - a_r) * inv;
+    /* the drone's filter */
+    drn_lfo = wrap1(drn_lfo + 0.07f * dt);
+    drone_lfo_hz = tanw(520.0f + 260.0f * sin01(drn_lfo));
+
+    for (i = 0; i < n; i++) {
+        float x = 0.0f, xm = 0.0f, xb = 0.0f, l, r, d, e, wl, wr, lo, bp, tl, tr;
+        int j;
+        /* the chord's and the melody's electric pianos */
+        for (k = 0; k < NEP; k++) {
+            ep_t *v = &ep[k];
+            if (v->st == ST_OFF)
+                continue;
+            if (v->mel)
+                xm += ep_tick(v);
+            else
+                x += ep_tick(v);
+        }
+        for (k = 0; k < NBR; k++)
+            if (br[k].st != ST_OFF)
+                xb += br_tick(&br[k], br_step[k], k_sus);
+        /* the pads */
+        for (k = 0; k < NPAD; k++) {
+            pad_t *p = &pad[k];
+            float s = 0.0f;
+            if (p->st == ST_OFF)
+                continue;
+            for (j = 0; j < 2 * p->n; j++) {
+                p->ph[j] = wrap1(p->ph[j] + p->inc[j]);
+                s += tri01(p->ph[j]);
+            }
+            svf(&p->lp, s, 0.0796f, 1.4142f, &lo, &bp);   /* tan(pi 1100 / 44100) */
+            pb_step(&p->st, &p->env, &p->k, &p->cnt);
+            x += lo * p->env * g_pad;
+        }
+        for (k = 0; k < NPAD; k++) {
+            bass_t *b = &bass[k];
+            if (b->st == ST_OFF)
+                continue;
+            b->ph = wrap1(b->ph + b->inc);
+            pb_step(&b->st, &b->env, &b->k, &b->cnt);
+            x += (sin01(b->ph) + 0.25f * tri01(b->ph)) * b->env;
+        }
+        /* the bus: the sketch's 0.6, the melody at MELODY's level (x 3.2), breath at 0.9 of that */
+        xm = xm * g_mel * 3.2f;
+        xb = xb * g_mel * 3.2f * 0.9f;
+        x = (x + xm + xb) * 0.6f;
+        /* the tremolo */
+        a_l += b_l;
+        a_r += b_r;
+        l = x * a_l;
+        r = x * a_r;
+        /* the drone joins after the tremolo, before the tape */
+        d = 0.0f;
+        for (k = 0; k < 2; k++) {
+            drone_t *dr = &drn[k];
+            float s;
+            if (!dr->on)
+                continue;
+            dr->g += (dr->gt - dr->g) * (dr->gt > 0.5f ? 0.0000151f : 0.0000283f);   /* in 1.5 s, out 0.8 s */
+            if (dr->gt < 0.5f && dr->g < 0.0005f) {
+                dr->on = 0;
+                continue;
+            }
+            s = 0.0f;
+            for (j = 0; j < 4; j++) {
+                dr->ph[j] = wrap1(dr->ph[j] + dr->inc[j]);
+                s += 2.0f * dr->ph[j] - 1.0f - blep(dr->ph[j], dr->inc[j]);
+            }
+            svf(&dr->lp, s, drone_lfo_hz, 0.7071f, &lo, &bp);   /* Web Audio's Q 3 (dB): about Q 1.4 */
+            d += lo * dr->g;
+        }
+        d *= g_drone;
+        l += d;
+        r += d;
+        /* the tape: wow (a delay, 15 ms, swinging by up to 3.5 ms at 0.55 Hz) and the highs going */
+        tape_l[tw] = (int16_t)(fm_clampf(l, -1.99f, 1.99f) * 16383.0f);
+        tape_r[tw] = (int16_t)(fm_clampf(r, -1.99f, 1.99f) * 16383.0f);
+        wow_ph = wrap1(wow_ph + 0.55f / AJ_SR);
+        {
+            float dd = 0.015f * AJ_SR + g_tape * 0.0035f * AJ_SR * sin01(wow_ph);
+            l = tape_read(tape_l, dd);
+            r = tape_read(tape_r, dd);
+        }
+        tw = (tw + 1u) & (DL - 1u);
+        svf(&tlp[0], l, glp, 1.4142f, &tl, &bp);
+        svf(&tlp[1], r, glp, 1.4142f, &tr, &bp);
+        /* the echo (0.52 s, 45 % back, darker each time; breath sends more) and the room */
+        e = echo_tick(0.5f * (tl + tr) * echog + xb * 0.35f, 0.52f, 0.45f, a_tone);
+        room(0.25f * (tl + tr) + 0.5f * e, fb, damp, &wl, &wr);
+        l = tl * dry + wl * revg + e;
+        r = tr * dry + wr * revg + e;
+        /* hiss */
+        {
+            float h0 = rnds(), h1 = rnds();
+            hiss_lp[0] += (h0 - hiss_lp[0]) * 0.39f;          /* the noise less its lows: above ~3.5 kHz */
+            hiss_lp[1] += (h1 - hiss_lp[1]) * 0.39f;
+            l += (h0 - hiss_lp[0]) * g_tape * 0.012f;
+            r += (h1 - hiss_lp[1]) * g_tape * 0.012f;
+        }
+        /* the compressor: 2 : 1 above -14 dB, 20 ms on, 0.5 s off */
+        {
+            float a = fm_maxf(fm_fabsf(l), fm_fabsf(r));
+            cmp_env += (a - cmp_env) * (a > cmp_env ? 0.0011f : 0.000045f);
+            if ((i & 15u) == 0u)
+                cmp_g = cmp_env > 0.2f ? fm_sqrtf(0.2f / cmp_env) : 1.0f;
+            l *= cmp_g;
+            r *= cmp_g;
+        }
+        /* MASTER (the sketch's (master / 80)^2 x 1.8), then the limiter */
+        gain_now += (gain - gain_now) * 0.004f;
+        l *= gain_now;
+        r *= gain_now;
+        {
+            float a = fm_maxf(fm_fabsf(l), fm_fabsf(r));
+            lim_env = a > lim_env ? a : lim_env + (a - lim_env) * 0.00009f;
+            if (lim_env > LIM_T) {
+                float g = LIM_T / lim_env;
+                l *= g;
+                r *= g;
+                limited = 1;
+            }
+        }
+        if (fm_fabsf(l) > pk)
+            pk = fm_fabsf(l);
+        if (fm_fabsf(r) > pk)
+            pk = fm_fabsf(r);
+        lr[2 * i] = (int32_t)(fm_clampf(l, -1.0f, 1.0f) * 8388000.0f);
+        lr[2 * i + 1] = (int32_t)(fm_clampf(r, -1.0f, 1.0f) * 8388000.0f);
+    }
+    for (k = 0; k < NEP; k++)
+        nv += ep[k].st != ST_OFF;
+    for (k = 0; k < NBR; k++)
+        nv += br[k].st != ST_OFF;
+    aj_voices = (uint8_t)nv;
+    if (pk > aj_peak)
+        aj_peak = pk;
+    aj_limited += (uint32_t)limited;
+}

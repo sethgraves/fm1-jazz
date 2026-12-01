@@ -1,0 +1,47 @@
+# The worst case for level and load: MASTER full, 13ths, every layer up, chords and melody stacked
+wait 600
+master 4096
+turn SELECT 1
+press GLO
+turn K2 30
+turn K3 40
+turn K4 20
+turn K1 30
+release GLO
+turn K2 20
+wav loud.wav
+key 7 down
+wait 20
+key 7 up
+key 14 down
+key 16 down
+key 18 down
+wait 600
+key 14 up
+key 16 up
+key 18 up
+key 0 down
+wait 20
+key 0 up
+wait 300
+key 2 down
+wait 20
+key 2 up
+key 21 down
+key 23 down
+wait 300
+key 21 up
+key 23 up
+key 9 down
+wait 20
+key 9 up
+key 15 down
+key 17 down
+key 19 down
+wait 1500
+key 15 up
+key 17 up
+key 19 up
+wait 4000
+wavstop
+expect voices 4

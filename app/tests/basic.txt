@@ -1,0 +1,78 @@
+# Ambient jazz in the host simulator: python3 base/tools/build.py app --host, then
+#   app/build/host/jazz_host app/tests/basic.txt app/build/host
+wait 600
+expect mood 0
+expect key 2
+expect color 1
+expect mvoice 2
+shot boot.png
+# C4 (key 7): the home chord, Dm9 in Silent Way on D
+key 7 down
+wait 30
+key 7 up
+wait 60
+expect deg 0
+expect nvoiced 4
+expect midi_out 5
+wav chord.wav
+wait 2500
+shot chord.png
+# melody: G4 (key 14), breath
+key 14 down
+wait 900
+key 14 up
+wait 1500
+# F3 (key 0): the IV chord, held through the next
+key 0 down
+wait 30
+key 0 up
+wait 2500
+expect deg 3
+# melody quick tap still plays: C5 (key 19)
+key 19 down
+wait 20
+key 19 up
+wait 2000
+wavstop
+# C#4 (key 8): fade
+key 8 down
+wait 30
+key 8 up
+wait 40
+expect deg -1
+# knobs and the GLO layer
+turn K1 5
+wait 30
+expect bloom 45
+press GLO
+turn K1 -5
+wait 30
+release GLO
+expect tape 25
+expect bloom 45
+tap ENV
+wait 30
+expect cvoice 1
+tap LFO
+wait 30
+expect mvoice 0
+turn PRESET 1
+wait 30
+expect mood 1
+turn SELECT 1
+wait 30
+expect color 2
+key 9 down
+wait 30
+key 9 up
+wait 1500
+shot thirteenths.png
+tap SAVE
+wait 40
+expect dirty 0
+reboot
+wait 600
+expect mood 1
+expect color 2
+expect cvoice 1
+expect tape 25
