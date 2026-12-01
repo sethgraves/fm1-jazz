@@ -25,6 +25,7 @@ static settings_t set;
 static uint8_t set_dirty;
 
 #define LIGHT_MAX 22u
+#define BOUNCE_MS 50u                    /* a key let go and back down this soon: one press (a bounce) */
 #define DOUBLE_MS 120u                   /* a key counted again this soon after it let go: a double */
 #define FIXED_VEL 96u
 
@@ -178,6 +179,8 @@ static struct {
     uint32_t msg_until;
     uint32_t held, btn;                  /* keys counted as held; buttons held */
     uint32_t off_at[NKEYS];              /* when each key last let go (ms) */
+    uint32_t pend_off[NKEYS];            /* a sensed key let go at this time, not yet passed on (0: none) */
+    uint32_t caught;                     /* bounces held together as one press */
     uint32_t played, missed, doubles;
     int32_t last_key;                    /* -1 none yet */
     uint8_t last_ok;                     /* the last touch counted (1) or was missed (0) */
@@ -323,9 +326,16 @@ static void input(void)
         if (k >= NKEYS)
             continue;
         if (e.type == EV_ON) {
-            counted(k, now);
+            if (ui.pend_off[k]) {            /* back down before the let-go was passed on: a bounce, still held */
+                ui.pend_off[k] = 0;
+                ui.caught++;
+                ui.redraw = 1;
+            } else {
+                counted(k, now);
+            }
         } else if (e.type == EV_OFF) {
-            let_go(k, now);
+            if (ui.held >> k & 1u)
+                ui.pend_off[k] = now ? now : 1u;
             if (ui.last_key == (int32_t)k)
                 ui.last_deep = sn_key[k].vmin;
         } else if (e.type == EV_GRAZE) {
@@ -337,6 +347,12 @@ static void input(void)
             ui.redraw = 1;
         }
     }
+    for (k = 0; k < NKEYS; k++)              /* a let-go that stayed let go: passed on */
+        if (ui.pend_off[k] && now - ui.pend_off[k] >= BOUNCE_MS) {
+            uint32_t t0 = ui.pend_off[k];
+            ui.pend_off[k] = 0;
+            let_go(k, t0);
+        }
     raw = plat_keys();                       /* the top row: on / off only */
     for (k = 0; k < NKEYS; k++) {
         uint32_t bit = 1u << k;
@@ -354,7 +370,7 @@ static void input(void)
         if (!(btn & bit) || (ui.btn & bit))
             continue;
         if (k == B_PLAY) {
-            ui.played = ui.missed = ui.doubles = 0;
+            ui.played = ui.missed = ui.doubles = ui.caught = 0;
             ui.last_key = -1;
             app_say("COUNTS", "RESET");
         } else if (k == B_SAVE) {
@@ -461,7 +477,12 @@ static void draw_top(void)
         cv_rect(4, 106, deep < 1023u ? (int32_t)((1023u - deep) * 232u / 1023u) : 0, 10, ui.last_ok ? C_HI : C_AMB);
     }
     cv_rect(4 + (int32_t)((1023u - p) * 232u / 1023u), 104, 2, 14, C_WHITE);   /* the threshold */
-    cv_text(4, 124, &FONT_XS, "PLAY RESETS COUNTS   SAVE KEEPS K1", C_DIM);
+    t[0] = 0;
+    text_cat(t, "BOUNCES CAUGHT ");
+    int_text((int32_t)ui.caught, n);
+    text_cat(t, n);
+    cv_text(4, 124, &FONT_XS, t, ui.caught ? C_GRAY : C_DIM);
+    cv_text(150, 124, &FONT_XS, "PLAY RESETS", C_DIM);
     cv_blit(0, 34);
 }
 
@@ -542,6 +563,8 @@ int app_expect(const char *what, int *got)
         *got = (int)ui.held;
     else if (!strcmp(what, "dirty"))
         *got = set_dirty;
+    else if (!strcmp(what, "caught"))
+        *got = (int)ui.caught;
     else
         return 0;
     return 1;

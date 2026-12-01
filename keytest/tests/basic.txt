@@ -11,11 +11,28 @@ expect midi_out 1
 key 7 up
 wait 80
 expect held 0
-key 24 down
+key 5 down
+wait 40
+key 5 up
+wait 12
+key 5 down
 wait 40
 expect played 2
+expect caught 1
+expect doubles 0
+key 5 up
+wait 120
+expect held 0
+key 5 down
+wait 40
+expect played 3
+key 5 up
+wait 80
+key 24 down
+wait 40
 key 24 up
 wait 40
+expect played 4
 turn K1 6
 wait 40
 expect light 6
