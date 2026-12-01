@@ -1,0 +1,42 @@
+# KEYTEST in the host simulator: python3 base/tools/build.py keytest --host, then
+#   keytest/build/host/keytest_host keytest/tests/basic.txt keytest/build/host
+wait 600
+expect light 0
+expect press 400
+shot boot.png
+key 7 down
+wait 60
+expect played 1
+expect midi_out 1
+key 7 up
+wait 80
+expect held 0
+key 24 down
+wait 40
+expect played 2
+key 24 up
+wait 40
+turn K1 6
+wait 40
+expect light 6
+expect press 520
+expect dirty 1
+key 3 down
+wait 60
+shot light6.png
+key 3 up
+wait 40
+turn K1 40
+wait 40
+expect light 20
+expect press 800
+tap SAVE
+wait 40
+expect dirty 0
+reboot
+wait 600
+expect light 20
+expect press 800
+tap PLAY
+wait 40
+expect played 0

@@ -1,0 +1,37 @@
+# KEYTEST: the device firmware, built on GitHub by the shared FM-1 builder (zvenson/fm1-build), as DREAM's is.
+# Runs on every push to main, or from Actions ("Run workflow"). The .fwsc is in the run's "packages" artifact.
+name: KEYTEST firmware
+
+on:
+  workflow_dispatch:
+  push:
+    branches: ['main']
+
+permissions:
+  contents: read
+
+jobs:
+  firmware:
+    uses: zvenson/fm1-build/.github/workflows/build.yml@v1
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    with:
+      sdk: true
+      tests-block: true
+      build: |
+        set -euo pipefail
+        sudo apt-get install -y -qq libfribidi0
+        python3 -c "from PIL import features; assert features.check('raqm'), 'Pillow without raqm'"
+        python3 base/tools/build.py keytest
+        mkdir -p build/out
+        cp keytest/build/keytest.fwsc build/out/
+      test: |
+        set -euo pipefail
+        python3 base/tools/build.py keytest --host
+        mkdir -p build/host-run
+        keytest/build/host/keytest_host keytest/tests/basic.txt build/host-run
+        cc -I base/include -I base/lib keytest/tests/soft_press.c -lm -o build/soft_press
+        build/soft_press
+      packages: build/out/*

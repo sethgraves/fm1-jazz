@@ -1,0 +1,18 @@
+# KEYTEST's build settings (fm1-base tools/build.py): a test firmware for the ambient jazz build
+name = "KEYTEST"               # APP_NAME is in app.h; this names the build's files
+id_prefix = "FM-1_57"          # package identity: dev FM-1_5700
+usb_manufacturer = "KEYTEST"
+usb_product = "KEYTEST FM-1"
+ble = false                    # no radio
+o2 = []
+words = "words.tsv"
+tagline = "How light can the FM-1's keys be pressed?"
+repo = ""
+licence = "MPL-2.0"
+credits = "Built on fm1-base by Charles Vestal and felucca-bsp, from Felucca by Leo Kuroshita (Hugelton Instruments)."
+author = "Seth Graves"
+description = "A test firmware: finds the lightest key press the FM-1 can take before keys misfire."
+tags = ["utility"]
+install = ""
+site = ""
+screenshot = "docs/img/screen-playing.png"
