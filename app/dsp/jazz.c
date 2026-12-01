@@ -190,7 +190,7 @@ static void ep_on(int note, float vel, int vibes, int mel, int id, float delay_s
     v->tine = 0.09f * vel * (1.0f - aj_cfg.bloom);
     v->tine_k = ramp_k(1.0f, 0.0001f, 0.3f);
     v->tine_n = (uint32_t)(0.3f * AJ_SR);
-    v->pk = 0.1f * vel;
+    v->pk = 0.1f * vel * (vibes ? 2.2f : 1.0f);   /* vibes x 2.2 (+7 dB): it was far under the Rhodes on the FM-1 */
     v->sus = vibes ? 0.12f : 0.3f;
     v->dec_s = vibes ? 4.0f : 5.0f;
     v->env = 0.0001f;
@@ -794,10 +794,11 @@ void aj_render(int32_t *lr, uint32_t n, float gain)
             pb_step(&b->st, &b->env, &b->k, &b->cnt);
             x += (sin01(b->ph) + 0.25f * tri01(b->ph)) * b->env;
         }
-        /* the bus: the sketch's 0.6, the melody at MELODY's level (x 3.2), breath at 0.9 of that */
-        xm = xm * g_mel * 3.2f;
-        xb = xb * g_mel * 3.2f * 0.9f;
-        x = (x + xm + xb) * 0.6f;
+        /* the bus: the sketch's 0.6, the melody at MELODY's level, breath at 0.9 of that */
+        /* (tuned on the FM-1, 2026-12-01: chords x 1.6, +4 dB over the sketch; melody x 2.3, -3 dB) */
+        xm = xm * g_mel * 2.3f;
+        xb = xb * g_mel * 2.3f * 0.9f;
+        x = (x * 1.6f + xm + xb) * 0.6f;
         /* the tremolo */
         a_l += b_l;
         a_r += b_r;
