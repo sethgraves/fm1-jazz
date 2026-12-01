@@ -136,7 +136,7 @@ typedef struct {
     uint32_t wait, n, age, minlen, start;
     float ph, inc, mph, minc, tph, tinc;
     float idx, idx_k, tine, tine_k;
-    uint32_t idx_n, tine_n;
+    uint32_t idx_n, tine_n, strike_wait;   /* vibes: the strike holds until the swell is in */
     float env, k;                        /* level, its per-sample factor in this stage */
     float pk, sus, dec_s;
 } ep_t;
@@ -178,18 +178,21 @@ static void ep_on(int note, float vel, int vibes, int mel, int id, float delay_s
     t = f * (vibes ? 9.2f : 7.0f) / AJ_SR;
     v->tinc = t < 0.45f ? t : 0.0f;      /* past Nyquist: no tine */
     /* the index: the sketch's deviation f x 2.4 (1.1) x vel, down to f x 0.12 over 1.8 s (0.5 s), as a PM index */
-    v->idx = (vibes ? 1.1f : 2.4f) * vel / r;
+    v->idx = (vibes ? 1.2f : 2.4f * vel / r);   /* vibes: a mallet's strike (tuned on the FM-1; the sketch's 0.31) */
+    v->strike_wait = vibes ? (uint32_t)(k_atk * 0.9f * AJ_SR) : 0u;
     {
         float end = 0.12f / r;
         if (end > v->idx)
             end = v->idx;
-        t = vibes ? 0.5f : 1.8f;
+        t = vibes ? 0.45f : 1.8f;
         v->idx_k = ramp_k(v->idx + 1e-6f, end + 1e-6f, t);
         v->idx_n = (uint32_t)(t * AJ_SR);
     }
-    v->tine = 0.09f * vel * (1.0f - aj_cfg.bloom);
-    v->tine_k = ramp_k(1.0f, 0.0001f, 0.3f);
-    v->tine_n = (uint32_t)(0.3f * AJ_SR);
+    v->tine = vibes ? 0.2f * vel * (1.0f - 0.5f * aj_cfg.bloom)   /* the bar's ping, through BLOOM too */
+                    : 0.09f * vel * (1.0f - aj_cfg.bloom);
+    t = vibes ? 0.35f : 0.3f;
+    v->tine_k = ramp_k(1.0f, 0.0001f, t);
+    v->tine_n = (uint32_t)(t * AJ_SR);
     v->pk = 0.1f * vel * (vibes ? 2.2f : 1.0f);   /* vibes x 2.2 (+7 dB): it was far under the Rhodes on the FM-1 */
     v->sus = vibes ? 0.12f : 0.3f;
     v->dec_s = vibes ? 4.0f : 5.0f;
@@ -237,7 +240,9 @@ static inline float ep_tick(ep_t *v)
             return 0.0f;
         }
     }
-    if (v->idx_n) {
+    if (v->strike_wait) {
+        v->strike_wait--;
+    } else if (v->idx_n) {
         v->idx *= v->idx_k;
         v->idx_n--;
     }
@@ -248,8 +253,10 @@ static inline float ep_tick(ep_t *v)
     if (v->tine_n && v->tinc > 0.0f) {
         v->tph = wrap1(v->tph + v->tinc);
         x += psin01(v->tph) * v->tine;
-        v->tine *= v->tine_k;
-        v->tine_n--;
+        if (!v->strike_wait) {
+            v->tine *= v->tine_k;
+            v->tine_n--;
+        }
     }
     return x * v->env;
 }
@@ -795,9 +802,9 @@ void aj_render(int32_t *lr, uint32_t n, float gain)
             x += (sin01(b->ph) + 0.25f * tri01(b->ph)) * b->env;
         }
         /* the bus: the sketch's 0.6, the melody at MELODY's level, breath at 0.9 of that */
-        /* (tuned on the FM-1, 2026-12-01: chords x 1.6, +4 dB over the sketch; melody x 2.3, -3 dB) */
-        xm = xm * g_mel * 2.3f;
-        xb = xb * g_mel * 2.3f * 0.9f;
+        /* (tuned on the FM-1, 2026-12-01: chords x 1.6, +4 dB over the sketch; melody x 1.85, -5 dB) */
+        xm = xm * g_mel * 1.85f;
+        xb = xb * g_mel * 1.85f * 0.9f;
         x = (x * 1.6f + xm + xb) * 0.6f;
         /* the tremolo */
         a_l += b_l;
