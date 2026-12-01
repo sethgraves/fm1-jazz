@@ -28,15 +28,15 @@ key 3 up
 wait 40
 turn K1 40
 wait 40
-expect light 20
-expect press 800
+expect light 22
+expect press 840
 tap SAVE
 wait 40
 expect dirty 0
 reboot
 wait 600
-expect light 20
-expect press 800
+expect light 22
+expect press 840
 tap PLAY
 wait 40
 expect played 0

@@ -18,23 +18,25 @@
 #define SET_MAGIC 0x4B545331u            /* "KTS1" */
 typedef struct {
     uint32_t magic;
-    uint8_t light;                       /* 0 .. LIGHT_MAX: the press threshold 400 + 20 x light */
+    uint8_t light;                       /* 0 .. LIGHT_MAX: the press threshold 400 + 20 x light (400 .. 840) */
     uint8_t rsv[3];
 } settings_t;
 static settings_t set;
 static uint8_t set_dirty;
 
-#define LIGHT_MAX 20u
+#define LIGHT_MAX 22u
 #define DOUBLE_MS 120u                   /* a key counted again this soon after it let go: a double */
 #define FIXED_VEL 96u
 
-static uint32_t light_press(uint32_t l) { return 400u + 20u * l; }   /* 400 .. 800 */
+static uint32_t light_press(uint32_t l) { return 400u + 20u * l; }   /* 400 .. 840 */
 static void light_apply(void)
 {
     uint32_t p = light_press(set.light);
     sn_cfg.touch = 900;                  /* the pill starts to conduct */
     sn_cfg.press = (uint16_t)p;          /* counted as pressed below this */
     sn_cfg.release = (uint16_t)(p + (900u - p) / 2u);   /* let go above this (two samples running) */
+    sn_cfg.wait = 0;                     /* count at the first sample below the threshold: no wait for a velocity */
+    sn_cfg.drive = 0;                    /* no driven samples (they only measure force), so every sample counts */
 }
 
 /* ------------------------------------------------------------------ voices --- */
@@ -180,6 +182,7 @@ static struct {
     int32_t last_key;                    /* -1 none yet */
     uint8_t last_ok;                     /* the last touch counted (1) or was missed (0) */
     uint16_t last_deep;                  /* the deepest reading of the last touch */
+    uint16_t last_ms;                    /* how long the last missed touch lasted */
     uint8_t bar[NKEYS];                  /* the live readings as drawn */
     uint8_t redraw, redraw_keys;
 } ui;
@@ -330,6 +333,7 @@ static void input(void)
             ui.last_key = (int32_t)k;
             ui.last_ok = 0;
             ui.last_deep = sn_key[k].vmin;
+            ui.last_ms = e.dt_ms;
             ui.redraw = 1;
         }
     }
@@ -432,7 +436,12 @@ static void draw_top(void)
         text_cat(t, "LAST ");
         note_name(53 + (int32_t)k, n);
         text_cat(t, n);
-        text_cat(t, ui.last_ok ? "  COUNTED" : "  MISSED");
+        text_cat(t, ui.last_ok ? "  COUNTED" : "  MISSED ");
+        if (!ui.last_ok) {
+            int_text(ui.last_ms, n);
+            text_cat(t, n);
+            text_cat(t, "MS");
+        }
         cv_text(4, 88, &FONT_XS, t, ui.last_ok ? C_HI : C_AMB);
         if (sense_is_analog(k)) {
             t[0] = 0;
