@@ -178,7 +178,7 @@ static void ep_on(int note, float vel, int vibes, int mel, int id, float delay_s
     t = f * (vibes ? 9.2f : 7.0f) / AJ_SR;
     v->tinc = t < 0.45f ? t : 0.0f;      /* past Nyquist: no tine */
     /* the index: the sketch's deviation f x 2.4 (1.1) x vel, down to f x 0.12 over 1.8 s (0.5 s), as a PM index */
-    v->idx = (vibes ? 0.75f : 2.4f * vel / r);   /* vibes: a soft mallet (tuned on the FM-1; the sketch's 0.31) */
+    v->idx = (vibes ? 0.35f : 2.4f * vel / r);   /* vibes: a soft mallet, about the sketch's 0.31 */
     {
         float end = 0.12f / r;
         if (end > v->idx)
@@ -187,16 +187,20 @@ static void ep_on(int note, float vel, int vibes, int mel, int id, float delay_s
         v->idx_k = ramp_k(v->idx + 1e-6f, end + 1e-6f, t);
         v->idx_n = (uint32_t)(t * AJ_SR);
     }
-    v->tine = vibes ? 0.12f * vel * (1.0f - 0.5f * aj_cfg.bloom)  /* the bar's ping */
+    v->tine = vibes ? 0.04f * vel * (1.0f - 0.5f * aj_cfg.bloom)  /* the bar's ping, faint */
                     : 0.11f * vel * (1.0f - 0.6f * aj_cfg.bloom); /* BLOOM softens the tine, no longer removes it */
     t = vibes ? 0.35f : 0.3f;
     v->tine_k = ramp_k(1.0f, 0.0001f, t);
     v->tine_n = (uint32_t)(t * AJ_SR);
-    v->pk = 0.1f * vel * (vibes ? 2.2f : 1.0f);   /* vibes x 2.2 (+7 dB): it was far under the Rhodes on the FM-1 */
-    v->sus = vibes ? 0.12f : 0.3f;
+    /* vibes: no sting (tuned on the FM-1). The sketch's falls from its peak to 12 %; here it settles to 30 %, as the
+     * Rhodes, so it rings as loud as before without jumping out first */
+    v->pk = 0.1f * vel * (vibes ? 1.25f : 1.0f);
+    v->sus = 0.3f;
     v->dec_s = vibes ? 4.0f : 5.0f;
     /* the attack swells from the key (a capacitor's curve, to 95 % in `att`), not the sketch's exponential ramp,
      * which is near silent for most of a long BLOOM */
+    if (vibes && att < 0.08f)            /* vibes never start instantly */
+        att = 0.08f;
     v->env = 0.0f;
     v->k = tau_k(fm_maxf(att, 0.004f) * 0.3333f);
     v->n = (uint32_t)(att * AJ_SR) + 1u;
