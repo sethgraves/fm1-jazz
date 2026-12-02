@@ -33,6 +33,7 @@ jobs:
         mkdir -p build/host-run
         app/build/host/jazz_host app/tests/basic.txt build/host-run
         app/build/host/jazz_host app/tests/loud.txt build/host-run
+        app/build/host/jazz_host app/tests/v2.txt build/host-run
         cc -I base/include -I app app/tests/chords_test.c -o build/chords_test
         build/chords_test > build/chords_c.txt
         node app/tests/chords_ref.js > build/chords_js.txt

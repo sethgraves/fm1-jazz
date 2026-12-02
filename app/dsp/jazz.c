@@ -15,7 +15,8 @@
 volatile aj_cfg_t aj_cfg = {0.35f, 0.60f, 0.35f, 0.45f, 0.30f, 0.70f, AJ_RHODES, 2};
 volatile uint8_t aj_voices;
 volatile float aj_peak;
-volatile uint32_t aj_limited, aj_shed_n;
+volatile uint32_t aj_limited, aj_shed_n, aj_plucks;
+volatile uint8_t aj_layers;
 
 /* ------------------------------------------------------------- helpers --- */
 /* What the RAM code (below) uses is always inlined and calls nothing in the flash (plat.h PLAT_RAM_CODE) */
@@ -95,12 +96,13 @@ AJI void svf(svf_t *s, float x, float g, float k, float *lo, float *bp)
 }
 
 /* ---------------------------------------------------------- the queue --- */
-enum { EV_CHORD = 1, EV_FADE, EV_MEL_ON, EV_MEL_OFF };
+enum { EV_CHORD = 1, EV_FADE, EV_MEL_ON, EV_MEL_OFF, EV_HARP };
 typedef struct {
     uint8_t type, n, id, voice, restrike, note;
     int8_t bass;
     uint8_t notes[AJ_MAXCH];
-    float vel;
+    float vel, delay;
+    uint16_t pcs;
 } ev_t;
 #define NQ 32u
 static ev_t q[NQ];
@@ -140,6 +142,16 @@ void aj_mel_on(int id, int note, int voice, float vel)
     e.note = (uint8_t)note;
     e.voice = (uint8_t)voice;
     e.vel = vel;
+    q_put(&e);
+}
+void aj_harp(uint16_t pcs, int root, float scale, float delay_s)
+{
+    ev_t e = {0};
+    e.type = EV_HARP;
+    e.pcs = pcs;
+    e.bass = (int8_t)root;
+    e.vel = scale;
+    e.delay = delay_s;
     q_put(&e);
 }
 void aj_mel_off(int id)
@@ -740,6 +752,199 @@ AJI float tape_read(const int16_t *t, float d)
     }
 }
 
+/* --------------------------------------------------------------- harp --- */
+/* The sketch's harpRun(): Karplus-Strong strings (a noise burst, the finger, round a loop that filters itself, the
+ * string), here played live and tuned to the cent (the sketch's rounded its loops: up to 20 cents out up high). Each
+ * pluck panned by its pitch, low left to high right; then a wooden body (+5 dB at 230 Hz) and 4.2 kHz. */
+#define NSTR 24
+#define SLEN 512u                        /* the lowest string, G2 (98 Hz): 450 samples round */
+typedef struct {
+    int16_t buf[SLEN];
+    float p, rho, gl, gr;                /* the loop's length (samples, less the averager's half); its loss a pass;
+                                          * the pan's gains */
+    uint32_t w, life;
+    uint8_t on;
+} str_t;
+static str_t str[NSTR];
+typedef struct {
+    uint32_t at;                         /* the sample it's due */
+    uint8_t note;
+    float lvl, pan;
+} pluck_t;
+#define NPL 48
+static pluck_t pls[NPL];
+static int npl;
+static uint32_t s_clock;
+
+static void string_start(int note, float lvl, float pan)
+{
+    int i, pick = 0;
+    uint32_t n, least = 0xFFFFFFFFu;
+    str_t *s;
+    float f, lp = 0.0f, ang;
+    for (i = 0; i < NSTR; i++) {         /* a free string, or the one nearest its end */
+        if (!str[i].on) {
+            pick = i;
+            break;
+        }
+        if (str[i].life < least) {
+            least = str[i].life;
+            pick = i;
+        }
+    }
+    s = &str[pick];
+    f = mtof((float)note + (rndf() - 0.5f) * 0.06f);   /* +-3 cents */
+    s->p = fm_minf(AJ_SR / f - 0.5f, (float)SLEN - 4.0f);
+    s->rho = fm_exp2f(fm_log2f(0.001f) / (f * 4.2f));
+    n = (uint32_t)s->p + 1u;
+    for (i = 0; i < (int)SLEN; i++)
+        s->buf[i] = 0;
+    for (i = 0; i < (int)n; i++) {       /* the finger: noise, a little dulled */
+        lp += 0.55f * (rnds() - lp);
+        s->buf[i] = (int16_t)(fm_clampf(lp * 1.8f, -1.0f, 1.0f) * 16000.0f);
+    }
+    s->w = n;
+    ang = (fm_clampf(pan, -1.0f, 1.0f) + 1.0f) * 0.78539816f;
+    s->gl = lvl * 1.6f * fm_cosf(ang) * (1.0f / 16000.0f);
+    s->gr = lvl * 1.6f * fm_sinf(ang) * (1.0f / 16000.0f);
+    s->life = (uint32_t)(4.5f * AJ_SR);
+    s->on = 1;
+    aj_plucks++;
+}
+
+/* a sweep over the chord's tones, from a G2..F#3 base up two and a half octaves; up three times in four, over 1.2 to
+ * 2.3 s, slowing as it climbs, each pluck a little early or late and a little louder or softer */
+static void harp_sweep(uint16_t pcs, int root, float scale, float delay)
+{
+    int notes[40], n = 0, base = 43 + root, o, x, i, up = rndf() < 0.75f;
+    float T = 1.2f + rndf() * 1.1f, lvl = 0.088f * scale;
+    if (base > 54)
+        base -= 12;
+    for (o = 0; o < 4; o++)
+        for (x = 0; x < 12; x++)
+            if ((pcs >> x) & 1u) {
+                int m = base + x + 12 * o;
+                if (m <= base + 31 && n < 40)
+                    notes[n++] = m;
+            }
+    for (i = 0; i < n && npl < NPL; i++) {
+        int m = up ? notes[i] : notes[n - 1 - i];
+        float t = delay + T * fm_powf((float)i / (float)n, 1.35f) + rndf() * 0.03f;
+        pluck_t *p = &pls[npl++];
+        p->at = s_clock + (uint32_t)(t * AJ_SR);
+        p->note = (uint8_t)m;
+        p->lvl = lvl * (1.0f - 0.3f * (float)i / (float)n) * (0.7f + 0.3f * rndf());
+        p->pan = fm_clampf((float)(m - 62) / 30.0f + (rndf() - 0.5f) * 0.3f, -0.8f, 0.8f);
+    }
+}
+
+AJ_RAM void str_run(str_t *s, float *bl, float *br, uint32_t n)
+{
+    uint32_t i, w = s->w;
+    const float p = s->p, rho = s->rho * 0.5f, gl = s->gl, gr = s->gr;
+    int16_t *b = s->buf;
+    for (i = 0; i < n; i++) {
+        float x = (float)w - p, fr, y;
+        int32_t ri;
+        if (x < 1.0f)
+            x += (float)SLEN;
+        ri = (int32_t)x;
+        fr = x - (float)ri;
+        {   /* the loop read at p and p + 1 behind, averaged: the string's own low-pass */
+            float a0 = (float)b[(uint32_t)(ri - 1) & (SLEN - 1u)], a1 = (float)b[(uint32_t)ri & (SLEN - 1u)],
+                  a2 = (float)b[(uint32_t)(ri + 1) & (SLEN - 1u)];
+            y = rho * (a1 + (a2 - a1) * fr + a0 + (a1 - a0) * fr);
+        }
+        b[w] = (int16_t)y;
+        w = (w + 1u) & (SLEN - 1u);
+        bl[i] += y * gl;
+        br[i] += y * gr;
+    }
+    s->w = w;
+    if (s->life > n)
+        s->life -= n;
+    else
+        s->on = 0;
+}
+
+/* ------------------------------------------------------------- freeze --- */
+/* The last 5 s at 14.7 kHz, mono, 8-bit mu-law (MELLO's format): 73.5 KB. Two loops of 3.8 s (5 s less a 1.2 s
+ * crossfaded seam), freezes taken in turn, each at its own speed (+-0.15 %) and a little to one side */
+#define FZ_DIV 3u
+#define FZ_RING 73500u
+#define FZ_XF 17640u
+#define FZ_LEN (FZ_RING - FZ_XF)
+static uint8_t fz_ring[FZ_RING] AJ_POOL;
+static uint8_t fz_lay[2][FZ_LEN] AJ_POOL;
+static volatile uint32_t fz_w;
+static uint32_t fz_sub;
+static float fz_acc, ulaw_dec[256];
+static struct {
+    float pos, rate, g, gl, gr;
+    volatile float gt;
+    volatile uint8_t has;
+} fz[2];
+static int fz_next;
+
+AJI uint8_t ulaw_enc(float x)            /* MELLO's: x -1..1 */
+{
+    int32_t v = (int32_t)(a_clamp(x, -1.0f, 1.0f) * 32635.0f), sign = 0, e, m;
+    if (v < 0) {
+        v = -v;
+        sign = 0x80;
+    }
+    v += 0x84;
+    for (e = 7; e > 0 && !(v & (0x4000 >> (7 - e))); e--)
+        ;
+    m = (v >> (e + 3)) & 0x0F;
+    return (uint8_t)~(sign | (e << 4) | m);
+}
+
+void aj_freeze(void)
+{
+    uint32_t head = fz_w, i;
+    int t = fz_next;
+    float keep = fz[t].has ? 0.5f : 0.0f, c = 1.0f, sn = 0.0f, dc, ds, w = 1.5707963f / (float)FZ_XF;
+    uint8_t *L = fz_lay[t];
+#define AT(j) ulaw_dec[fz_ring[(head + (j)) % FZ_RING]]
+    dc = fm_cosf(w);                     /* the seam's equal-power crossfade, turned a step at a time */
+    ds = fm_sinf(w);
+    for (i = 0; i < FZ_LEN; i++) {
+        float v;
+        if (i < FZ_XF) {
+            float c2;
+            v = AT(i + FZ_LEN) * c + AT(i) * sn;
+            c2 = c * dc - sn * ds;
+            sn = sn * dc + c * ds;
+            c = c2;
+        } else {
+            v = AT(i);
+        }
+        L[i] = ulaw_enc(fm_tanhf(ulaw_dec[L[i]] * keep + v));
+    }
+#undef AT
+    if (!fz[t].has) {
+        float ang = (t ? 0.3f : -0.3f) * 0.78539816f + 0.78539816f;
+        fz[t].pos = 0.0f;
+        fz[t].g = 0.0f;
+        fz[t].gl = fm_cosf(ang);
+        fz[t].gr = fm_sinf(ang);
+    }
+    fz[t].rate = (1.0f + (rndf() - 0.5f) * 0.003f) / (float)FZ_DIV;
+    fz[t].gt = 0.8f;
+    fz[t].has = 1;
+    fz_next = 1 - t;
+    if (aj_layers < 255)
+        aj_layers++;
+}
+
+void aj_clear(void)
+{
+    fz[0].gt = fz[1].gt = 0.0f;
+    fz_next = 0;
+    aj_layers = 0;
+}
+
 /* ----------------------------------------------------------- the render --- */
 static float motor_ph, trem_ph, wow_ph, g_tlp = 13000.0f, hiss_lp[2], cmp_env, cmp_g = 1.0f, lim_env, gain_now;
 static float g_space, g_tape, g_mel;
@@ -761,6 +966,13 @@ void aj_init(void)
     g_space = aj_cfg.space;
     g_tape = aj_cfg.tape;
     g_mel = aj_cfg.mel;
+    for (i = 0; i < 256; i++) {          /* mu-law's decode table (MELLO's) */
+        int u = ~i & 0xFF, sign = u & 0x80, e = (u >> 4) & 7, m = u & 0x0F;
+        int32_t v = (((m << 3) + 0x84) << e) - 0x84;
+        ulaw_dec[i] = (float)(sign ? -v : v) * (1.0f / 32768.0f);
+    }
+    for (i = 0; i < (int)FZ_RING; i++)
+        fz_ring[i] = ulaw_enc(0.0f);
     br_nz_k2 = ramp_k(0.9f, 0.35f, 0.44f);
     br_nz_n2 = (uint32_t)(0.44f * AJ_SR);
 }
@@ -826,6 +1038,8 @@ static void events(void)
                 br_on(e->note - 12, e->vel, e->id);
             else
                 ep_on(e->note, e->vel, e->voice == AJ_VIBES, 1, e->id, 0.01f, k_atk * 0.4f);   /* melody: quicker */
+        } else if (e->type == EV_HARP) {
+            harp_sweep(e->pcs, e->bass, e->vel, e->delay);
         } else if (e->type == EV_MEL_OFF) {
             for (i = 0; i < NEP; i++)
                 if (ep[i].mel && ep[i].id == e->id && ep[i].st != ST_OFF && ep[i].st != ST_REL)
@@ -840,7 +1054,10 @@ static void events(void)
 
 /* the block: each voice into its bus, then the effects, sample by sample (RAM code) */
 #define AJ_MAXN 256u
-static float b_ch[AJ_MAXN], b_vib[AJ_MAXN], b_mel[AJ_MAXN], b_vmel[AJ_MAXN], b_br[AJ_MAXN], b_dr[AJ_MAXN];
+static float b_ch[AJ_MAXN], b_vib[AJ_MAXN], b_mel[AJ_MAXN], b_vmel[AJ_MAXN], b_br[AJ_MAXN], b_dr[AJ_MAXN], b_hl[AJ_MAXN],
+    b_hr[AJ_MAXN];
+static svf_t hbody[2];
+static float hlp[2];
 static struct {                          /* what the effects need, worked out once a block */
     float al, ar, bl, br;                /* the tremolo's gains, and their steps */
     float glp, echog, dry, revg, a_tone, damp, g_drone, g_tape, g_mel, cmp_g, gain, pk;
@@ -868,6 +1085,17 @@ AJ_RAM void fx_run(int32_t *lr, uint32_t n)
         d = b_dr[i] * fx.g_drone;
         l = x * al + d;
         r = x * ar + d;
+        {   /* the harp: its wooden body (a bell, +5 dB at 230 Hz, Q 1.1) and 4.2 kHz, into the bus */
+            float hl = b_hl[i], hr = b_hr[i], hlo, hbp;
+            svf(&hbody[0], hl, 0.01638f, 0.909f, &hlo, &hbp);
+            hl += 0.778f * 0.909f * hbp;
+            svf(&hbody[1], hr, 0.01638f, 0.909f, &hlo, &hbp);
+            hr += 0.778f * 0.909f * hbp;
+            hlp[0] += (hl - hlp[0]) * 0.45f;   /* ~4.2 kHz */
+            hlp[1] += (hr - hlp[1]) * 0.45f;
+            l += hlp[0] * 0.6f;
+            r += hlp[1] * 0.6f;
+        }
         /* the tape: wow (a delay, 15 ms, swinging by up to 3.5 ms at 0.55 Hz) and the highs going */
         tape_l[tw] = (int16_t)(a_clamp(l, -1.99f, 1.99f) * 16383.0f);
         tape_r[tw] = (int16_t)(a_clamp(r, -1.99f, 1.99f) * 16383.0f);
@@ -880,8 +1108,43 @@ AJ_RAM void fx_run(int32_t *lr, uint32_t n)
         tw = (tw + 1u) & (DL - 1u);
         svf(&tlp[0], l, fx.glp, 1.4142f, &tl, &bp);
         svf(&tlp[1], r, fx.glp, 1.4142f, &tr, &bp);
-        /* the echo (0.52 s, 45 % back, darker each time; breath sends more) and the room */
+        /* the echo (0.52 s, 45 % back, darker each time; breath sends more) */
         e = echo_tick(0.5f * (tl + tr) * fx.echog + xb * 0.35f, 0.52f, 0.45f, fx.a_tone);
+        /* freeze: what's playing into the last 5 s; the frozen loops back in, to the dry and the room (not the
+         * echo, not the record head) */
+        fz_acc += tl + tr;
+        if (++fz_sub >= FZ_DIV) {
+            uint32_t w = fz_w;
+            fz_ring[w] = ulaw_enc(fz_acc * (0.5f / (float)FZ_DIV));
+            fz_w = w + 1u >= FZ_RING ? 0u : w + 1u;
+            fz_acc = 0.0f;
+            fz_sub = 0;
+        }
+        {
+            int j;
+            for (j = 0; j < 2; j++) {
+                float pos, fr, a, b2, sv;
+                uint32_t ip;
+                if (!fz[j].has)
+                    continue;
+                fz[j].g += (fz[j].gt - fz[j].g) * (fz[j].gt > fz[j].g ? 0.000113f : 0.0000283f);   /* .2 s in, .8 s out */
+                if (fz[j].gt == 0.0f && fz[j].g < 0.0005f) {
+                    fz[j].has = 0;
+                    continue;
+                }
+                pos = fz[j].pos + fz[j].rate;
+                if (pos >= (float)FZ_LEN)
+                    pos -= (float)FZ_LEN;
+                fz[j].pos = pos;
+                ip = (uint32_t)pos;
+                fr = pos - (float)ip;
+                a = ulaw_dec[fz_lay[j][ip]];
+                b2 = ulaw_dec[fz_lay[j][ip + 1u >= FZ_LEN ? 0u : ip + 1u]];
+                sv = (a + (b2 - a) * fr) * fz[j].g;
+                tl += sv * fz[j].gl;
+                tr += sv * fz[j].gr;
+            }
+        }
         room(0.25f * (tl + tr) + 0.5f * e, 0.93f, fx.damp, &wl, &wr);
         l = tl * fx.dry + wl * fx.revg + e;
         r = tr * fx.dry + wr * fx.revg + e;
@@ -990,7 +1253,20 @@ void aj_render(int32_t *lr, uint32_t n, float gain)
     g_lp = tanw(520.0f + 260.0f * sin01(drn_lfo));
 
     for (i = 0; i < n; i++)
-        b_ch[i] = b_vib[i] = b_mel[i] = b_vmel[i] = b_br[i] = b_dr[i] = 0.0f;
+        b_ch[i] = b_vib[i] = b_mel[i] = b_vmel[i] = b_br[i] = b_dr[i] = b_hl[i] = b_hr[i] = 0.0f;
+    {   /* the harp's plucks that fall in this block */
+        int j = 0, m;
+        for (m = 0; m < npl; m++) {
+            if ((int32_t)(pls[m].at - (s_clock + n)) < 0)
+                string_start(pls[m].note, pls[m].lvl, pls[m].pan);
+            else
+                pls[j++] = pls[m];
+        }
+        npl = j;
+    }
+    for (k = 0; k < NSTR; k++)
+        if (str[k].on)
+            PLAT_FAR(str_run)(&str[k], b_hl, b_hr, n);
     for (k = 0; k < NEP; k++) {
         ep_t *v = &ep[k];
         if (v->st != ST_OFF)
@@ -1009,6 +1285,7 @@ void aj_render(int32_t *lr, uint32_t n, float gain)
         if (drn[k].on)
             PLAT_FAR(drone_run)(&drn[k], b_dr, n, g_lp);
     PLAT_FAR(fx_run)(lr, n);
+    s_clock += n;
 
     for (k = 0; k < NEP; k++)
         nv += ep[k].st != ST_OFF;

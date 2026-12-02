@@ -74,7 +74,36 @@ static struct {
     char name[24], notes[48];
     int v[8], vn, bass;                  /* its voicing, for MIDI's note-offs */
     uint8_t mel_held[NKEYS];             /* the melody note each key started (MIDI), 0 none */
-} play = {-1, {0}, {0}, {0}, 0, 0, {0}};
+    uint16_t pcs;                        /* the chord's pitch classes over its root, for the harp */
+    int root;
+    uint8_t harp_last;                   /* the last chord brought a sweep */
+    uint32_t harp_at;                    /* when the last sweep was (ms) */
+} play = {-1, {0}, {0}, {0}, 0, 0, {0}, 0, 0, 0, 0};
+
+static uint32_t app_rng = 0x9E3779B9u;
+static float app_rand(void)              /* 0..1 */
+{
+    app_rng ^= app_rng << 13;
+    app_rng ^= app_rng >> 17;
+    app_rng ^= app_rng << 5;
+    return (float)(app_rng >> 8) * (1.0f / 16777216.0f);
+}
+
+/* a harp sweep over the chord sounding (or home's, before any): ARP, F#3, and the chords' own */
+static void harp_now(float delay_s)
+{
+    if (play.deg < 0) {
+        chord_t c = chord_for(0);
+        int i;
+        uint16_t pcs = 0;
+        for (i = 0; i < c.n; i++)
+            pcs |= (uint16_t)(1u << (c.t[i] % 12));
+        aj_harp(pcs, c.root, 1.0f, delay_s);
+    } else {
+        aj_harp(play.pcs, play.root, 1.0f, delay_s);
+    }
+    play.harp_at = plat_ms();
+}
 
 static void midi(uint32_t st, uint32_t d1, uint32_t d2)
 {
@@ -102,6 +131,20 @@ static void chord_on(int d)
     for (i = 0; i < play.vn; i++)
         midi(0x90u, (uint32_t)play.v[i], 100);
     play.deg = d;
+    play.root = c.root;
+    play.pcs = 0;
+    for (i = 0; i < c.n; i++)
+        play.pcs |= (uint16_t)(1u << (c.t[i] % 12));
+    /* the sketch's sweeps on chord changes: never two chords running, none within 5 s of the last; HARP how often
+     * (100: every other chord). A little after the chord, later under a slow BLOOM */
+    if (set.harp > 0 && !play.harp_last && plat_ms() - play.harp_at > 5000u
+        && app_rand() < (float)set.harp * 0.01f) {
+        float bl = (float)set.bloom * 0.01f;
+        harp_now(0.1f + (0.006f + bl * bl * 3.2f) * 0.3f);
+        play.harp_last = 1;
+    } else {
+        play.harp_last = 0;
+    }
     chord_name(&c, play.name);
     play.notes[0] = 0;
     for (i = 0; i < play.vn; i++) {
@@ -173,6 +216,8 @@ static struct {
     uint8_t glo, redraw, redraw_keys;
     uint32_t cpu_peak;
     uint32_t bounces;
+    uint32_t rec_at;                     /* REC went down then (0: up) */
+    uint8_t rec_held, layers_drawn;
 } ui;
 
 static void int_text(int32_t v, char *b)
@@ -232,6 +277,20 @@ static void speak(void)
     ann_tick(plat_ms());
 }
 
+static void freeze_now(void)
+{
+    char t[8];
+    aj_freeze();
+    int_text(aj_layers > 4 ? 4 : aj_layers, t);
+    app_say("FREEZE", aj_layers > 1 ? t : "");
+    ui.redraw = 1;
+}
+static void clear_now(void)
+{
+    aj_clear();
+    app_say("LOOPS", "CLEARED");
+}
+
 /* the keys: a press and a let-go each, after the bounce filter */
 static void key_down(uint32_t k)
 {
@@ -242,11 +301,12 @@ static void key_down(uint32_t k)
                 chord_fade();
                 app_say("FADE", "");
             } else if (n == 54) {
-                app_say("HARP", "COMES IN V2");
+                harp_now(0.02f);
+                app_say("HARP", "");
             } else if (n == 56) {
-                app_say("FREEZE", "COMES IN V2");
+                freeze_now();
             } else if (n == 58) {
-                app_say("CLEAR LOOPS", "COMES IN V2");
+                clear_now();
             }
             return;
         }
@@ -373,11 +433,13 @@ static void input(void)
             app_say(t, "");
             break;
         }
-        case B_REC:
-            app_say("FREEZE", "COMES IN V2");
+        case B_REC:                      /* freeze when let go; held 0.6 s: clear */
+            ui.rec_at = now ? now : 1u;
+            ui.rec_held = 0;
             break;
         case B_ARP:
-            app_say("HARP", "COMES IN V2");
+            harp_now(0.02f);
+            app_say("HARP", "");
             break;
         case B_SEQ:
             app_say("DRIFT", "COMES IN V3");
@@ -386,6 +448,16 @@ static void input(void)
             break;
         }
         ui.redraw = 1;
+    }
+    if (ui.rec_at) {
+        if (!(btn >> B_REC & 1u)) {
+            if (!ui.rec_held)
+                freeze_now();
+            ui.rec_at = 0;
+        } else if (!ui.rec_held && now - ui.rec_at >= 600u) {
+            ui.rec_held = 1;
+            clear_now();
+        }
     }
     if (btn != ui.btn)
         ui.redraw = 1;
@@ -438,7 +510,8 @@ static void input(void)
         static const uint8_t DEG_KEY[7] = {7, 9, 11, 0, 2, 4, 6};   /* degree to its white key in the chord half */
         uint32_t keys = ui.held | (play.deg >= 0 ? 1u << DEG_KEY[play.deg] : 0u),
                  b = (ui.glo ? 1u << B_GLO : 0u) | (set_dirty ? 1u << B_SAVE : 0u)
-                     | (set.cvoice == AJ_VIBES ? 1u << B_ENV : 0u) | (set.mvoice != AJ_RHODES ? 1u << B_LFO : 0u);
+                     | (set.cvoice == AJ_VIBES ? 1u << B_ENV : 0u) | (set.mvoice != AJ_RHODES ? 1u << B_LFO : 0u)
+                     | (aj_layers ? 1u << B_REC : 0u);
         plat_glow(1);
         plat_leds(b, keys);
     }
@@ -487,6 +560,15 @@ static void draw_top(void)
             text_cat(t, ui.msg[1]);
         }
         cv_text((240 - text_w(&FONT_XS, t)) / 2, 76, &FONT_XS, t, C_WHITE);
+    }
+    if (aj_layers) {                     /* frozen: how many stacked (the oldest fade as more go on) */
+        char n[8];
+        t[0] = 0;
+        text_cat(t, "FROZEN ");
+        int_text(aj_layers > 4 ? 4 : aj_layers, n);
+        text_cat(t, n);
+        text_cat(t, aj_layers > 1 ? " LAYERS" : " LAYER");
+        cv_text(232 - text_w(&FONT_XS, t), 0, &FONT_XS, t, C_TEAL);
     }
     cv_blit(0, 30);
     /* the voices and the layer */
@@ -575,6 +657,10 @@ void app_frame(void)
         last_deg = (uint32_t)play.deg;
         ui.redraw = ui.redraw_keys = 1;
     }
+    if (aj_layers != ui.layers_drawn) {
+        ui.layers_drawn = aj_layers;
+        ui.redraw = 1;
+    }
     if (ui.glo != last_glo) {
         last_glo = ui.glo;
         ui.redraw = 1;
@@ -624,6 +710,10 @@ int app_expect(const char *what, int *got)
         *got = aj_voices;
     else if (!strcmp(what, "held"))
         *got = (int)ui.held;
+    else if (!strcmp(what, "layers"))
+        *got = aj_layers;
+    else if (!strcmp(what, "plucked"))
+        *got = aj_plucks > 0;
     else if (!strcmp(what, "limited"))
         *got = (int)aj_limited;
     else

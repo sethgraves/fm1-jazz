@@ -1,0 +1,44 @@
+# v2: the harp and freeze in the host simulator
+wait 600
+master 3200
+wav v2.wav
+# a chord, then ARP: a sweep over it
+key 7 down
+wait 30
+key 7 up
+wait 800
+tap ARP
+wait 2600
+expect plucked 1
+# freeze: REC tapped
+tap REC
+wait 100
+expect layers 1
+shot frozen.png
+# a new chord over the loop, then G#3 (key 3) freezes again
+key 0 down
+wait 30
+key 0 up
+wait 3000
+key 3 down
+wait 30
+key 3 up
+wait 100
+expect layers 2
+# F#3 (key 1): a sweep
+key 1 down
+wait 30
+key 1 up
+wait 3000
+key 8 down
+wait 30
+key 8 up
+wait 4000
+# REC held: clear
+press REC
+wait 800
+release REC
+wait 100
+expect layers 0
+wait 3000
+wavstop

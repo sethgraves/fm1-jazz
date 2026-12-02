@@ -14,6 +14,9 @@ Pick a mood and a key once. White keys are the scale; C is always home; black ke
 | --- | --- |
 | F3 to E4, white | the seven chords of the mood. A chord rings until the next |
 | F4 to G5 | single melody notes on the same scale (a black key plays the white key below) |
+| F#3 | a harp sweep over the chord |
+| G#3 | freeze |
+| A#3 | clear the frozen loops |
 | C#4 | fade the chord |
 
 ## Controls
@@ -24,9 +27,11 @@ Pick a mood and a key once. White keys are the scale; C is always home; black ke
 | ALGORITHM | key |
 | SELECT | color: 7ths, 9ths, 11ths and 13ths |
 | MASTER | volume |
-| K1 to K4 | BLOOM (how slowly notes swell in), SPACE (echo and room), DRIFT (v3), HARP (v2) |
+| K1 to K4 | BLOOM (how slowly notes swell in), SPACE (echo and room), DRIFT (v3), HARP (how often a chord change brings a sweep; 100: every other chord) |
 | GLO held, K1 to K4 | TAPE (wow, darkening, hiss), HAZE (the pad), DRONE, MELODY level |
 | PLAY | fade the chord |
+| REC | freeze the last 5 seconds as a loop, stacking on what's frozen; hold to clear |
+| ARP | a harp sweep |
 | ENV | chord voice: Rhodes or Vibes |
 | LFO | melody voice: Rhodes, Vibes or Breath |
 | OCT- / OCT+ | the melody's octave |
@@ -37,6 +42,6 @@ Power-on sound: Silent Way in D, 9ths, Rhodes chords, Breath melody.
 
 ## Roadmap
 
-- v1 (this): chords, moods, color, voice leading, Rhodes, Vibes, Breath, pad, bass, drone, space, tape
-- v2: harp, freeze
+- v1: chords, moods, color, voice leading, Rhodes, Vibes, Breath, pad, bass, drone, space, tape
+- v2 (this): harp, freeze
 - v3: Drift
