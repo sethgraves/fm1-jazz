@@ -216,8 +216,7 @@ static struct {
     uint8_t glo, redraw, redraw_keys;
     uint32_t cpu_peak;
     uint32_t bounces;
-    uint32_t rec_at;                     /* REC went down then (0: up) */
-    uint8_t rec_held, layers_drawn;
+    uint8_t layers_drawn;
 } ui;
 
 static void int_text(int32_t v, char *b)
@@ -277,18 +276,21 @@ static void speak(void)
     ann_tick(plat_ms());
 }
 
-static void freeze_now(void)
-{
-    char t[8];
-    aj_freeze();
-    int_text(aj_layers > 4 ? 4 : aj_layers, t);
-    app_say("FREEZE", aj_layers > 1 ? t : "");
-    ui.redraw = 1;
-}
 static void clear_now(void)
 {
     aj_clear();
-    app_say("LOOPS", "CLEARED");
+    app_say("FREEZE", "OFF");
+    ui.redraw = 1;
+}
+static void freeze_now(void)             /* on / off: a loop of the last 5 s, or that loop fading out */
+{
+    if (aj_layers) {
+        clear_now();
+        return;
+    }
+    aj_freeze();
+    app_say("FREEZE", "ON");
+    ui.redraw = 1;
 }
 
 /* the keys: a press and a let-go each, after the bounce filter */
@@ -433,9 +435,8 @@ static void input(void)
             app_say(t, "");
             break;
         }
-        case B_REC:                      /* freeze when let go; held 0.6 s: clear */
-            ui.rec_at = now ? now : 1u;
-            ui.rec_held = 0;
+        case B_REC:
+            freeze_now();
             break;
         case B_ARP:
             harp_now(0.02f);
@@ -448,16 +449,6 @@ static void input(void)
             break;
         }
         ui.redraw = 1;
-    }
-    if (ui.rec_at) {
-        if (!(btn >> B_REC & 1u)) {
-            if (!ui.rec_held)
-                freeze_now();
-            ui.rec_at = 0;
-        } else if (!ui.rec_held && now - ui.rec_at >= 600u) {
-            ui.rec_held = 1;
-            clear_now();
-        }
     }
     if (btn != ui.btn)
         ui.redraw = 1;
@@ -561,15 +552,8 @@ static void draw_top(void)
         }
         cv_text((240 - text_w(&FONT_XS, t)) / 2, 76, &FONT_XS, t, C_WHITE);
     }
-    if (aj_layers) {                     /* frozen: how many stacked (the oldest fade as more go on) */
-        char n[8];
-        t[0] = 0;
-        text_cat(t, "FROZEN ");
-        int_text(aj_layers > 4 ? 4 : aj_layers, n);
-        text_cat(t, n);
-        text_cat(t, aj_layers > 1 ? " LAYERS" : " LAYER");
-        cv_text(232 - text_w(&FONT_XS, t), 0, &FONT_XS, t, C_TEAL);
-    }
+    if (aj_layers)                       /* a loop frozen */
+        cv_text(232 - text_w(&FONT_XS, "FROZEN"), 0, &FONT_XS, "FROZEN", C_TEAL);
     cv_blit(0, 30);
     /* the voices and the layer */
     cv_begin(240, 22, C_BLACK);

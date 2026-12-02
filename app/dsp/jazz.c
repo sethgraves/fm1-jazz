@@ -812,29 +812,133 @@ static void string_start(int note, float lvl, float pan)
     aj_plucks++;
 }
 
-/* a sweep over the chord's tones, from a G2..F#3 base up two and a half octaves; up three times in four, over 1.2 to
- * 2.3 s, slowing as it climbs, each pluck a little early or late and a little louder or softer */
+/* The harp's gestures: a harpist playing along doesn't sweep the same way twice. Each sweep picks one (never the
+ * last one again) and varies it: where it starts, how far, how fast, the shape of its timing and its dynamics. */
+enum { G_UP, G_DOWN, G_ROLL, G_WAVE, G_BROKEN, G_ANSWER, G_HIGH, NG };
+static const uint8_t G_WEIGHT[NG] = {24, 12, 15, 10, 15, 13, 11};
+static int g_last = -1;
+
+static void pluck_at(int m, float t, float lvl)
+{
+    pluck_t *p;
+    if (npl >= NPL)
+        return;
+    p = &pls[npl++];
+    p->at = s_clock + (uint32_t)(fm_maxf(t, 0.0f) * AJ_SR);
+    p->note = (uint8_t)m;
+    p->lvl = lvl * (0.8f + 0.25f * rndf());
+    p->pan = fm_clampf((float)(m - 62) / 30.0f + (rndf() - 0.5f) * 0.3f, -0.8f, 0.8f);
+}
+
+/* a run over notes[0..n): t0 on, lasting dur, its timing bent by curve (> 1 slows as it goes, < 1 rushes), loose
+ * by jit; its level from l0 to l1; skip: the chance a note is passed over */
+static void run(const int *notes, int n, float t0, float dur, float curve, float jit, float l0, float l1, float skip)
+{
+    int i;
+    for (i = 0; i < n; i++) {
+        float u = n > 1 ? (float)i / (float)(n - 1) : 0.0f;
+        if (i > 0 && i < n - 1 && rndf() < skip)
+            continue;
+        pluck_at(notes[i], t0 + dur * fm_powf(u, curve) + (rndf() - 0.5f) * jit, l0 + (l1 - l0) * u);
+    }
+}
+
 static void harp_sweep(uint16_t pcs, int root, float scale, float delay)
 {
-    int notes[40], n = 0, base = 43 + root, o, x, i, up = rndf() < 0.75f;
-    float T = 1.2f + rndf() * 1.1f, lvl = 0.088f * scale;
-    if (base > 54)
-        base -= 12;
-    for (o = 0; o < 4; o++)
+    int all[40], n = 0, base = 36 + root, o, x, i, g, w = 0, sel[40], k;
+    float lvl = 0.088f * scale * (0.85f + 0.3f * rndf());
+    if (base < 43)                       /* the root from G2 to F#3 (the sketch's 43 + root put it a fifth off) */
+        base += 12;
+    for (o = 0; o < 4; o++)              /* the chord's tones, G2..F#3 up two and a half octaves */
         for (x = 0; x < 12; x++)
             if ((pcs >> x) & 1u) {
                 int m = base + x + 12 * o;
                 if (m <= base + 31 && n < 40)
-                    notes[n++] = m;
+                    all[n++] = m;
             }
-    for (i = 0; i < n && npl < NPL; i++) {
-        int m = up ? notes[i] : notes[n - 1 - i];
-        float t = delay + T * fm_powf((float)i / (float)n, 1.35f) + rndf() * 0.03f;
-        pluck_t *p = &pls[npl++];
-        p->at = s_clock + (uint32_t)(t * AJ_SR);
-        p->note = (uint8_t)m;
-        p->lvl = lvl * (1.0f - 0.3f * (float)i / (float)n) * (0.7f + 0.3f * rndf());
-        p->pan = fm_clampf((float)(m - 62) / 30.0f + (rndf() - 0.5f) * 0.3f, -0.8f, 0.8f);
+    for (i = 0; i < 40; i++)
+        all[i] = i < n ? all[i] : all[n - 1];
+    for (g = 0; g < NG; g++)             /* the gesture: weighted, never the last one again */
+        w += g == g_last ? 0 : G_WEIGHT[g];
+    {
+        int r = (int)(rndf() * (float)w);
+        for (g = 0; g < NG; g++) {
+            if (g == g_last)
+                continue;
+            if (r < G_WEIGHT[g])
+                break;
+            r -= G_WEIGHT[g];
+        }
+        if (g >= NG)
+            g = G_UP;
+    }
+    g_last = g;
+    switch (g) {
+    case G_UP:
+    case G_DOWN: {                       /* a glissando: some stretch of the range, any speed and shape */
+        int lo = (int)(rndf() * (float)n * 0.35f), hi = n - (int)(rndf() * (float)n * 0.3f);
+        k = 0;
+        if (hi - lo < 4)
+            lo = 0, hi = n;
+        for (i = lo; i < hi; i++)
+            sel[k++] = g == G_UP ? all[i] : all[hi - 1 - (i - lo)];
+        run(sel, k, delay, 0.8f + rndf() * 1.6f, 0.75f + rndf() * 0.9f, 0.02f + rndf() * 0.04f,
+            lvl * (rndf() < 0.5f ? 1.0f : 0.7f), lvl * (rndf() < 0.5f ? 1.0f : 0.65f), 0.12f);
+        break;
+    }
+    case G_ROLL: {                       /* a chord rolled, one octave in the middle */
+        int lo = n / 3 + (int)(rndf() * 2.0f);
+        k = 0;
+        for (i = lo; i < n && all[i] < all[lo] + 12; i++)
+            sel[k++] = all[i];
+        run(sel, k, delay, 0.12f + rndf() * 0.3f, 1.0f, 0.015f, lvl * 0.9f, lvl, 0.0f);
+        break;
+    }
+    case G_WAVE: {                       /* up, and back down a different way */
+        int lo = (int)(rndf() * (float)n * 0.25f), top = n - 1 - (int)(rndf() * 3.0f), back;
+        float d1 = 0.6f + rndf() * 0.8f;
+        k = 0;
+        for (i = lo; i <= top; i++)
+            sel[k++] = all[i];
+        run(sel, k, delay, d1, 1.1f, 0.03f, lvl * 0.75f, lvl, 0.1f);
+        k = 0;
+        back = top - 1 - (int)(rndf() * 2.0f);
+        for (i = back; i >= lo + (n / 4); i--)
+            sel[k++] = all[i];
+        run(sel, k, delay + d1 + 0.08f + rndf() * 0.2f, 0.5f + rndf() * 0.9f, 0.9f, 0.04f, lvl * 0.85f, lvl * 0.5f,
+            0.2f);
+        break;
+    }
+    case G_BROKEN: {                     /* a few tones, unevenly, as if picked out */
+        int cnt = 3 + (int)(rndf() * 3.0f), at = n / 3 + (int)(rndf() * (float)(n / 3));
+        float t = delay;
+        for (i = 0; i < cnt; i++) {
+            at += (rndf() < 0.7f ? 1 : -1) * (1 + (int)(rndf() * 2.0f));
+            at = at < 0 ? 1 : at >= n ? n - 2 : at;
+            pluck_at(all[at], t, lvl * (0.75f + 0.25f * rndf()));
+            t += 0.15f + rndf() * 0.4f;
+        }
+        break;
+    }
+    case G_ANSWER: {                     /* a low root, a breath, then a short roll up high */
+        int lo = n - 4 - (int)(rndf() * 3.0f);
+        pluck_at(all[0], delay, lvl * 1.1f);
+        k = 0;
+        for (i = lo < 1 ? 1 : lo; i < n && k < 5; i++)
+            sel[k++] = all[i];
+        run(sel, k, delay + 0.3f + rndf() * 0.4f, 0.15f + rndf() * 0.35f, 1.0f, 0.02f, lvl * 0.8f, lvl * 0.7f, 0.0f);
+        break;
+    }
+    default: {                           /* a short glissando in the top octave, either way */
+        int lo = n - 5 - (int)(rndf() * 4.0f), up = rndf() < 0.6f;
+        k = 0;
+        if (lo < 0)
+            lo = 0;
+        for (i = lo; i < n; i++)
+            sel[k++] = up ? all[i] : all[n - 1 - (i - lo)];
+        run(sel, k, delay, 0.3f + rndf() * 0.5f, 1.2f, 0.02f, lvl * 0.8f, lvl * 0.6f, 0.1f);
+        break;
+    }
     }
 }
 
@@ -868,14 +972,14 @@ AJ_RAM void str_run(str_t *s, float *bl, float *br, uint32_t n)
 }
 
 /* ------------------------------------------------------------- freeze --- */
-/* The last 5 s at 14.7 kHz, mono, 8-bit mu-law (MELLO's format): 73.5 KB. Two loops of 3.8 s (5 s less a 1.2 s
- * crossfaded seam), freezes taken in turn, each at its own speed (+-0.15 %) and a little to one side */
+/* The last 5 s at 14.7 kHz, mono, 8-bit mu-law (MELLO's format): 73.5 KB. One loop of 3.8 s (5 s less a 1.2 s
+ * crossfaded seam). (Four stacked layers, the sketch's, were too much: one is plenty under the chords.) */
 #define FZ_DIV 3u
 #define FZ_RING 73500u
 #define FZ_XF 17640u
 #define FZ_LEN (FZ_RING - FZ_XF)
 static uint8_t fz_ring[FZ_RING] AJ_POOL;
-static uint8_t fz_lay[2][FZ_LEN] AJ_POOL;
+static uint8_t fz_lay[1][FZ_LEN] AJ_POOL;
 static volatile uint32_t fz_w;
 static uint32_t fz_sub;
 static float fz_acc, ulaw_dec[256];
@@ -883,8 +987,7 @@ static struct {
     float pos, rate, g, gl, gr;
     volatile float gt;
     volatile uint8_t has;
-} fz[2];
-static int fz_next;
+} fz[1];
 
 AJI uint8_t ulaw_enc(float x)            /* MELLO's: x -1..1 */
 {
@@ -900,12 +1003,12 @@ AJI uint8_t ulaw_enc(float x)            /* MELLO's: x -1..1 */
     return (uint8_t)~(sign | (e << 4) | m);
 }
 
-void aj_freeze(void)
+void aj_freeze(void)                     /* one loop: what's frozen is replaced, fading in over .2 s */
 {
     uint32_t head = fz_w, i;
-    int t = fz_next;
-    float keep = fz[t].has ? 0.5f : 0.0f, c = 1.0f, sn = 0.0f, dc, ds, w = 1.5707963f / (float)FZ_XF;
-    uint8_t *L = fz_lay[t];
+    float c = 1.0f, sn = 0.0f, dc, ds, w = 1.5707963f / (float)FZ_XF;
+    uint8_t *L = fz_lay[0];
+    fz[0].has = 0;                       /* (a loop still fading out stops here) */
 #define AT(j) ulaw_dec[fz_ring[(head + (j)) % FZ_RING]]
     dc = fm_cosf(w);                     /* the seam's equal-power crossfade, turned a step at a time */
     ds = fm_sinf(w);
@@ -920,28 +1023,21 @@ void aj_freeze(void)
         } else {
             v = AT(i);
         }
-        L[i] = ulaw_enc(fm_tanhf(ulaw_dec[L[i]] * keep + v));
+        L[i] = ulaw_enc(v);
     }
 #undef AT
-    if (!fz[t].has) {
-        float ang = (t ? 0.3f : -0.3f) * 0.78539816f + 0.78539816f;
-        fz[t].pos = 0.0f;
-        fz[t].g = 0.0f;
-        fz[t].gl = fm_cosf(ang);
-        fz[t].gr = fm_sinf(ang);
-    }
-    fz[t].rate = (1.0f + (rndf() - 0.5f) * 0.003f) / (float)FZ_DIV;
-    fz[t].gt = 0.8f;
-    fz[t].has = 1;
-    fz_next = 1 - t;
-    if (aj_layers < 255)
-        aj_layers++;
+    fz[0].pos = 0.0f;
+    fz[0].g = 0.0f;
+    fz[0].gl = fz[0].gr = 0.7071f;
+    fz[0].rate = 1.0f / (float)FZ_DIV;
+    fz[0].gt = 0.8f;
+    fz[0].has = 1;
+    aj_layers = 1;
 }
 
 void aj_clear(void)
 {
-    fz[0].gt = fz[1].gt = 0.0f;
-    fz_next = 0;
+    fz[0].gt = 0.0f;
     aj_layers = 0;
 }
 
@@ -1122,7 +1218,7 @@ AJ_RAM void fx_run(int32_t *lr, uint32_t n)
         }
         {
             int j;
-            for (j = 0; j < 2; j++) {
+            for (j = 0; j < 1; j++) {
                 float pos, fr, a, b2, sv;
                 uint32_t ip;
                 if (!fz[j].has)

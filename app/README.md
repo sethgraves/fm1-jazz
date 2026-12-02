@@ -15,8 +15,8 @@ Pick a mood and a key once. White keys are the scale; C is always home; black ke
 | F3 to E4, white | the seven chords of the mood. A chord rings until the next |
 | F4 to G5 | single melody notes on the same scale (a black key plays the white key below) |
 | F#3 | a harp sweep over the chord |
-| G#3 | freeze |
-| A#3 | clear the frozen loops |
+| G#3 | freeze on / off |
+| A#3 | freeze off |
 | C#4 | fade the chord |
 
 ## Controls
@@ -30,7 +30,7 @@ Pick a mood and a key once. White keys are the scale; C is always home; black ke
 | K1 to K4 | BLOOM (how slowly notes swell in), SPACE (echo and room), DRIFT (v3), HARP (how often a chord change brings a sweep; 100: every other chord) |
 | GLO held, K1 to K4 | TAPE (wow, darkening, hiss), HAZE (the pad), DRONE, MELODY level |
 | PLAY | fade the chord |
-| REC | freeze the last 5 seconds as a loop, stacking on what's frozen; hold to clear |
+| REC | freeze on / off: the last 5 seconds as a loop, or that loop fading out |
 | ARP | a harp sweep |
 | ENV | chord voice: Rhodes or Vibes |
 | LFO | melody voice: Rhodes, Vibes or Breath |

@@ -15,7 +15,7 @@ tap REC
 wait 100
 expect layers 1
 shot frozen.png
-# a new chord over the loop, then G#3 (key 3) freezes again
+# a new chord over the loop, then G#3 (key 3): off, and again: a new loop
 key 0 down
 wait 30
 key 0 up
@@ -24,7 +24,12 @@ key 3 down
 wait 30
 key 3 up
 wait 100
-expect layers 2
+expect layers 0
+key 3 down
+wait 30
+key 3 up
+wait 100
+expect layers 1
 # F#3 (key 1): a sweep
 key 1 down
 wait 30
@@ -34,10 +39,8 @@ key 8 down
 wait 30
 key 8 up
 wait 4000
-# REC held: clear
-press REC
-wait 800
-release REC
+# REC again: off
+tap REC
 wait 100
 expect layers 0
 wait 3000

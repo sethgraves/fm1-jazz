@@ -40,9 +40,8 @@ void aj_mel_off(int id);                 /* held at least through its attack: a 
 /* the harp, pedaled to the chord: a sweep over its tones (pcs: a bit per pitch class over root), up or down, loose;
  * scale: its level (1 a gesture, 0.5 Drift's); delay_s: when it starts */
 void aj_harp(uint16_t pcs, int root, float scale, float delay_s);
-/* freeze: the last 5 s of what's playing, looped with its seam crossfaded, stacked on what's frozen (two loops at
- * slightly different speeds, taken in turn; each freeze halves what was in its loop, so the oldest fades). Main loop
- * only (it bakes the loop there). aj_clear: they fade out over 2.5 s */
+/* freeze: the last 5 s of what's playing, looped with its seam crossfaded; one loop, replaced by the next. Main
+ * loop only (it bakes the loop there). aj_clear: it fades out */
 void aj_freeze(void);
 void aj_clear(void);
 
@@ -51,5 +50,5 @@ extern volatile uint8_t aj_voices;       /* voices sounding */
 extern volatile float aj_peak;           /* the output's peak since last read, 0..1 */
 extern volatile uint32_t aj_limited;     /* blocks the limiter worked in */
 extern volatile uint32_t aj_shed_n;      /* voices shed for time */
-extern volatile uint8_t aj_layers;       /* freezes stacked since the last clear (the screen says up to 4) */
+extern volatile uint8_t aj_layers;       /* 1: a loop is frozen */
 extern volatile uint32_t aj_plucks;      /* harp strings plucked */
