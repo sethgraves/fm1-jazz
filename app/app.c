@@ -8,12 +8,14 @@
  *   F3 .. E4 white   the seven chords of the mood, stacked in thirds; COLOR adds 9ths or 11ths and 13ths, dropping
  *                    any that sits a half step over a chord tone. Rootless above a bass note, each chord in the
  *                    inversion nearest the last. A chord rings until the next (hold is always on).
- *   F4 .. G5 white   single melody notes on the same scale (black keys: the white key below)
- *   C#4              fade the chord (as PLAY). F#3 harp, G#3 freeze, A#3 clear: v2
+ *   F4 .. G5 white   single melody notes on the same scale
+ *   C#4              fade the chord (as PLAY). F#3 a harp sweep
+ *   F#4 .. F#5 black hand percussion: F#4 shaker (held), G#4 chimes, A#4 finger cymbal, C#5 frame drum,
+ *                    D#5 rainstick, F#5 the drum's slap
  *
  *   PRESETS mood  ALGORITHM key  SELECT color  MASTER volume
- *   K1 BLOOM  K2 SPACE  K3 DRIFT (v3)  K4 HARP (v2);  GLO held: K1 TAPE  K2 HAZE  K3 DRONE  K4 MELODY
- *   PLAY fade  ENV chord voice  LFO melody voice  OCT-/+ melody octave  SAVE power-on sound  HOME the CPU
+ *   K1 BLOOM  K2 SPACE  K3 DRIFT (v3)  K4 HARP (how often);  GLO held: K1 TAPE  K2 HAZE  K3 DRONE  K4 MELODY
+ *   PLAY fade  ARP a harp sweep  ENV chord voice  LFO melody voice  OCT-/+ melody octave  SAVE power-on sound  HOME the CPU
  *
  * The keys: their analog readings (lib/sense.c) at the stock depth, counted at the first reading past it (no wait
  * for a velocity: every key plays at one level), and a key back down within 50 ms of letting go is the same press
@@ -216,7 +218,6 @@ static struct {
     uint8_t glo, redraw, redraw_keys;
     uint32_t cpu_peak;
     uint32_t bounces;
-    uint8_t layers_drawn;
 } ui;
 
 static void int_text(int32_t v, char *b)
@@ -276,21 +277,47 @@ static void speak(void)
     ann_tick(plat_ms());
 }
 
-static void clear_now(void)
+/* the melody side's black keys: hand percussion. F#4 shaker (while held), G#4 chimes, A#4 finger cymbal, C#5 frame
+ * drum, D#5 rainstick, F#5 the drum's high slap */
+static int perc_of(int n)
 {
-    aj_clear();
-    app_say("FREEZE", "OFF");
-    ui.redraw = 1;
-}
-static void freeze_now(void)             /* on / off: a loop of the last 5 s, or that loop fading out */
-{
-    if (aj_layers) {
-        clear_now();
-        return;
+    switch (n) {
+    case 66:
+        return AJ_SHAKER;
+    case 68:
+        return AJ_CHIMES;
+    case 70:
+        return AJ_TING;
+    case 73:
+        return AJ_DRUM;
+    case 75:
+        return AJ_RAIN;
+    case 78:
+        return AJ_TAK;
+    default:
+        return -1;
     }
-    aj_freeze();
-    app_say("FREEZE", "ON");
-    ui.redraw = 1;
+}
+static uint16_t scale_pcs(void)
+{
+    uint16_t m = 0;
+    int i;
+    for (i = 0; i < 7; i++)
+        m |= (uint16_t)(1u << ((set.key + MOODS[set.mood].s[i]) % 12));
+    return m;
+}
+static void perc(int n, int on)
+{
+    static const uint8_t GM[6] = {82, 84, 81, 64, 70, 63};   /* MIDI out, channel 10: shaker, bell tree, triangle,
+                                                              * low conga, maracas, high conga */
+    int k = perc_of(n);
+    if (k < 0)
+        return;
+    aj_perc(k, on, scale_pcs());
+    if (on)
+        midi(0x99u, GM[k], 90);
+    else
+        midi(0x89u, GM[k], 0);
 }
 
 /* the keys: a press and a let-go each, after the bounce filter */
@@ -305,14 +332,12 @@ static void key_down(uint32_t k)
             } else if (n == 54) {
                 harp_now(0.02f);
                 app_say("HARP", "");
-            } else if (n == 56) {
-                freeze_now();
-            } else if (n == 58) {
-                clear_now();
             }
             return;
         }
         chord_on(WD[n % 12]);
+    } else if ((0x54Au >> (n % 12)) & 1u) {
+        perc(n, 1);
     } else {
         mel_on(k);
     }
@@ -320,7 +345,10 @@ static void key_down(uint32_t k)
 }
 static void key_up(uint32_t k)
 {
-    if (53 + (int)k >= 65)
+    int n = 53 + (int)k;
+    if (n >= 65 && ((0x54Au >> (n % 12)) & 1u))
+        perc(n, 0);
+    else if (n >= 65)
         mel_off(k);                      /* chords: hold is always on */
 }
 
@@ -435,9 +463,6 @@ static void input(void)
             app_say(t, "");
             break;
         }
-        case B_REC:
-            freeze_now();
-            break;
         case B_ARP:
             harp_now(0.02f);
             app_say("HARP", "");
@@ -501,8 +526,7 @@ static void input(void)
         static const uint8_t DEG_KEY[7] = {7, 9, 11, 0, 2, 4, 6};   /* degree to its white key in the chord half */
         uint32_t keys = ui.held | (play.deg >= 0 ? 1u << DEG_KEY[play.deg] : 0u),
                  b = (ui.glo ? 1u << B_GLO : 0u) | (set_dirty ? 1u << B_SAVE : 0u)
-                     | (set.cvoice == AJ_VIBES ? 1u << B_ENV : 0u) | (set.mvoice != AJ_RHODES ? 1u << B_LFO : 0u)
-                     | (aj_layers ? 1u << B_REC : 0u);
+                     | (set.cvoice == AJ_VIBES ? 1u << B_ENV : 0u) | (set.mvoice != AJ_RHODES ? 1u << B_LFO : 0u);
         plat_glow(1);
         plat_leds(b, keys);
     }
@@ -552,8 +576,6 @@ static void draw_top(void)
         }
         cv_text((240 - text_w(&FONT_XS, t)) / 2, 76, &FONT_XS, t, C_WHITE);
     }
-    if (aj_layers)                       /* a loop frozen */
-        cv_text(232 - text_w(&FONT_XS, "FROZEN"), 0, &FONT_XS, "FROZEN", C_TEAL);
     cv_blit(0, 30);
     /* the voices and the layer */
     cv_begin(240, 22, C_BLACK);
@@ -641,10 +663,6 @@ void app_frame(void)
         last_deg = (uint32_t)play.deg;
         ui.redraw = ui.redraw_keys = 1;
     }
-    if (aj_layers != ui.layers_drawn) {
-        ui.layers_drawn = aj_layers;
-        ui.redraw = 1;
-    }
     if (ui.glo != last_glo) {
         last_glo = ui.glo;
         ui.redraw = 1;
@@ -694,8 +712,10 @@ int app_expect(const char *what, int *got)
         *got = aj_voices;
     else if (!strcmp(what, "held"))
         *got = (int)ui.held;
-    else if (!strcmp(what, "layers"))
-        *got = aj_layers;
+    else if (!strcmp(what, "perc12"))   /* twelve or more hits */
+        *got = aj_perc_hits >= 12u;
+    else if (!strcmp(what, "perc"))
+        *got = (int)aj_perc_hits;
     else if (!strcmp(what, "plucked"))
         *got = aj_plucks > 0;
     else if (!strcmp(what, "limited"))

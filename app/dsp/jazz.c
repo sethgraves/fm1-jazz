@@ -15,8 +15,7 @@
 volatile aj_cfg_t aj_cfg = {0.35f, 0.60f, 0.35f, 0.45f, 0.30f, 0.70f, AJ_RHODES, 2};
 volatile uint8_t aj_voices;
 volatile float aj_peak;
-volatile uint32_t aj_limited, aj_shed_n, aj_plucks;
-volatile uint8_t aj_layers;
+volatile uint32_t aj_limited, aj_shed_n, aj_plucks, aj_perc_hits;
 
 /* ------------------------------------------------------------- helpers --- */
 /* What the RAM code (below) uses is always inlined and calls nothing in the flash (plat.h PLAT_RAM_CODE) */
@@ -96,7 +95,7 @@ AJI void svf(svf_t *s, float x, float g, float k, float *lo, float *bp)
 }
 
 /* ---------------------------------------------------------- the queue --- */
-enum { EV_CHORD = 1, EV_FADE, EV_MEL_ON, EV_MEL_OFF, EV_HARP };
+enum { EV_CHORD = 1, EV_FADE, EV_MEL_ON, EV_MEL_OFF, EV_HARP, EV_PERC };
 typedef struct {
     uint8_t type, n, id, voice, restrike, note;
     int8_t bass;
@@ -152,6 +151,15 @@ void aj_harp(uint16_t pcs, int root, float scale, float delay_s)
     e.bass = (int8_t)root;
     e.vel = scale;
     e.delay = delay_s;
+    q_put(&e);
+}
+void aj_perc(int kind, int on, uint16_t scale)
+{
+    ev_t e = {0};
+    e.type = EV_PERC;
+    e.id = (uint8_t)kind;
+    e.restrike = (uint8_t)on;
+    e.pcs = scale;
     q_put(&e);
 }
 void aj_mel_off(int id)
@@ -971,74 +979,265 @@ AJ_RAM void str_run(str_t *s, float *bl, float *br, uint32_t n)
         s->on = 0;
 }
 
-/* ------------------------------------------------------------- freeze --- */
-/* The last 5 s at 14.7 kHz, mono, 8-bit mu-law (MELLO's format): 73.5 KB. One loop of 3.8 s (5 s less a 1.2 s
- * crossfaded seam). (Four stacked layers, the sketch's, were too much: one is plenty under the chords.) */
-#define FZ_DIV 3u
-#define FZ_RING 73500u
-#define FZ_XF 17640u
-#define FZ_LEN (FZ_RING - FZ_XF)
-static uint8_t fz_ring[FZ_RING] AJ_POOL;
-static uint8_t fz_lay[1][FZ_LEN] AJ_POOL;
-static volatile uint32_t fz_w;
-static uint32_t fz_sub;
-static float fz_acc, ulaw_dec[256];
+/* --------------------------------------------------------- percussion --- */
+/* Hand percussion, played from the melody side's black keys (after Carlos Nino): a shaker that shakes while its key is
+ * held, wind chimes tuned to the mood, a finger cymbal, a frame drum low and high, a rainstick. Every sound is a few
+ * ringing partials (a modal voice) or a band of noise; they are set back in the space in the effects (softened, a
+ * pre-delayed room, the tape echo). Levels and partials from the previews (2026-12-02). */
+#define NPV 24
+typedef struct {
+    uint8_t on, np;                      /* np: partials (0: noise only) */
+    float ph[4], inc[4], amp[4], k[4];   /* the partials: phase, step, level, per-sample decay */
+    float inc_to, glide;                 /* the first partial glides to inc_to (a drum's pitch falling) */
+    svf_t bp;
+    float g, kq, nz, nk;                 /* the noise: band, width, level, decay */
+    float gl, gr;
+    uint32_t life;
+} pv_t;
+static pv_t pv[NPV];
+typedef struct {
+    uint32_t at;
+    uint8_t kind;
+    float f, lvl, pan;
+} pev_t;
+#define NPE 64
+static pev_t pev[NPE];
+static int npe;
+enum { PH_SHAKE, PH_CHIME, PH_TING, PH_DRUM, PH_TAK, PH_GRAIN };
+static struct {                          /* the shaker held: a loose sixteenth pulse at 84 bpm, swelling in */
+    uint8_t on;
+    uint32_t next, i;
+    float sw;
+} shk;
 static struct {
-    float pos, rate, g, gl, gr;
-    volatile float gt;
-    volatile uint8_t has;
-} fz[1];
+    uint32_t t0, len;                    /* the rainstick falling: when it started, how long (samples, 0: not) */
+} rain;
+static uint16_t perc_scale;              /* the mood's pitch classes, for the chimes */
 
-AJI uint8_t ulaw_enc(float x)            /* MELLO's: x -1..1 */
+static pv_t *pv_get(void)
 {
-    int32_t v = (int32_t)(a_clamp(x, -1.0f, 1.0f) * 32635.0f), sign = 0, e, m;
-    if (v < 0) {
-        v = -v;
-        sign = 0x80;
-    }
-    v += 0x84;
-    for (e = 7; e > 0 && !(v & (0x4000 >> (7 - e))); e--)
-        ;
-    m = (v >> (e + 3)) & 0x0F;
-    return (uint8_t)~(sign | (e << 4) | m);
-}
-
-void aj_freeze(void)                     /* one loop: what's frozen is replaced, fading in over .2 s */
-{
-    uint32_t head = fz_w, i;
-    float c = 1.0f, sn = 0.0f, dc, ds, w = 1.5707963f / (float)FZ_XF;
-    uint8_t *L = fz_lay[0];
-    fz[0].has = 0;                       /* (a loop still fading out stops here) */
-#define AT(j) ulaw_dec[fz_ring[(head + (j)) % FZ_RING]]
-    dc = fm_cosf(w);                     /* the seam's equal-power crossfade, turned a step at a time */
-    ds = fm_sinf(w);
-    for (i = 0; i < FZ_LEN; i++) {
-        float v;
-        if (i < FZ_XF) {
-            float c2;
-            v = AT(i + FZ_LEN) * c + AT(i) * sn;
-            c2 = c * dc - sn * ds;
-            sn = sn * dc + c * ds;
-            c = c2;
-        } else {
-            v = AT(i);
+    int i, pick = 0;
+    uint32_t least = 0xFFFFFFFFu;
+    for (i = 0; i < NPV; i++) {
+        if (!pv[i].on)
+            return &pv[i];
+        if (pv[i].life < least) {
+            least = pv[i].life;
+            pick = i;
         }
-        L[i] = ulaw_enc(v);
     }
-#undef AT
-    fz[0].pos = 0.0f;
-    fz[0].g = 0.0f;
-    fz[0].gl = fz[0].gr = 0.7071f;
-    fz[0].rate = 1.0f / (float)FZ_DIV;
-    fz[0].gt = 0.8f;
-    fz[0].has = 1;
-    aj_layers = 1;
+    return &pv[pick];
+}
+static void pv_pan(pv_t *v, float pan)
+{
+    float ang = (fm_clampf(pan, -1.0f, 1.0f) + 1.0f) * 0.78539816f;
+    v->gl = fm_cosf(ang);
+    v->gr = fm_sinf(ang);
+}
+/* a modal voice: n partials at f x ratio, each its own level and ring (s, to -60 dB) */
+static pv_t *pv_modal(float f, const float *ratio, const float *amp, const float *ring, int n, float lvl, float pan)
+{
+    pv_t *v = pv_get();
+    int i;
+    float longest = 0.0f;
+    v->np = 0;
+    for (i = 0; i < n; i++) {
+        float fi = f * ratio[i] * (1.0f + (rndf() - 0.5f) * 0.002f);
+        if (fi > 16000.0f)
+            continue;
+        v->ph[v->np] = 0.0f;
+        v->inc[v->np] = fi / AJ_SR;
+        v->amp[v->np] = amp[i] * lvl;
+        v->k[v->np] = fm_exp2f(-9.966f / (ring[i] * 2.0f * AJ_SR));   /* -60 dB over ring x 2 (Web Audio's e-folds) */
+        longest = fm_maxf(longest, ring[i]);
+        v->np++;
+    }
+    v->inc_to = v->inc[0];
+    v->glide = 0.0f;
+    v->nz = 0.0f;
+    v->nk = 0.0f;
+    pv_pan(v, pan);
+    v->life = (uint32_t)(longest * 2.2f * AJ_SR);
+    v->on = 1;
+    return v;
+}
+/* a band of noise: a shaker's seeds, a drum's slap, centred on fc, ring s */
+static void pv_noise(pv_t *v, float fc, float q, float ring, float lvl)
+{
+    v->bp.a = v->bp.b = 0.0f;
+    v->g = tanw(fc);
+    v->kq = 1.0f / q;
+    v->nz = lvl;
+    v->nk = fm_exp2f(-9.966f / (ring * 2.0f * AJ_SR));
+    if ((uint32_t)(ring * 2.2f * AJ_SR) > v->life)
+        v->life = (uint32_t)(ring * 2.2f * AJ_SR);
 }
 
-void aj_clear(void)
+static void perc_hit(int kind, float f, float lvl, float pan)
 {
-    fz[0].gt = 0.0f;
-    aj_layers = 0;
+    aj_perc_hits++;
+    static const float CH_R[4] = {1.0f, 2.76f, 5.40f, 8.93f}, CH_A[4] = {0.5f, 0.25f, 0.12f, 0.06f},
+                       CH_T[4] = {3.2f, 1.6f, 0.8f, 0.4f};
+    static const float TG_R[4] = {1.0f, 1.59f, 2.14f, 2.82f}, TG_A[4] = {0.5f, 0.3f, 0.2f, 0.12f},
+                       TG_T[4] = {3.5f, 2.2f, 1.4f, 0.9f};
+    static const float ONE[1] = {1.0f};
+    pv_t *v;
+    switch (kind) {
+    case PH_SHAKE:                       /* seeds: a wide band round 7 kHz, 18 ms */
+        v = pv_modal(100.0f, ONE, ONE, ONE, 0, 0.0f, pan);
+        v->life = 0;
+        pv_noise(v, 7000.0f, 0.8f, 0.018f, lvl * 1.4f);
+        break;
+    case PH_CHIME:                       /* a tube of a wind chime */
+        pv_modal(f, CH_R, CH_A, CH_T, 4, lvl, pan);
+        break;
+    case PH_TING:                        /* a finger cymbal */
+        pv_modal(2100.0f + rndf() * 400.0f, TG_R, TG_A, TG_T, 4, lvl, pan);
+        break;
+    case PH_DRUM:                        /* a frame drum: its skin falling from 118 Hz to 78, and the fingers' slap */
+    case PH_TAK: {
+        int hi = kind == PH_TAK;
+        float ring[1] = {hi ? 0.12f : 0.28f};
+        v = pv_modal(hi ? 190.0f : 78.0f, ONE, ONE, ring, 1, lvl, pan);
+        v->inc[0] = (hi ? 260.0f : 118.0f) / AJ_SR;
+        v->glide = 1.0f / (0.05f * AJ_SR);
+        pv_noise(v, hi ? 3000.0f : 1200.0f, 0.5f, hi ? 0.012f : 0.02f, lvl * (hi ? 0.3f : 0.15f));
+        break;
+    }
+    default: {                           /* a rainstick's seed: a click, 2..6 ms, 2.5..7 kHz */
+        float ring[1] = {0.001f + rndf() * 0.0015f};
+        pv_modal(f, ONE, ONE, ring, 1, lvl, pan);
+        break;
+    }
+    }
+}
+
+static void pev_add(uint32_t at, int kind, float f, float lvl, float pan)
+{
+    pev_t *e;
+    if (npe >= NPE)
+        return;
+    e = &pev[npe++];
+    e->at = at;
+    e->kind = (uint8_t)kind;
+    e->f = f;
+    e->lvl = lvl;
+    e->pan = pan;
+}
+
+/* a key: on (held) or off; only the shaker cares about off */
+static void perc_key(int kind, int on)
+{
+    uint32_t t = s_clock;
+    int i;
+    if (kind == AJ_SHAKER) {
+        shk.on = (uint8_t)on;
+        if (on) {
+            shk.next = t;
+            shk.i = 0;
+            shk.sw = 0.15f;
+        }
+        return;
+    }
+    if (!on)
+        return;
+    switch (kind) {
+    case AJ_CHIMES: {                    /* a gust: 3..6 tubes, unevenly, from the mood's notes two octaves up */
+        int notes[24], n = 0, m;
+        float at = 0.0f;
+        for (m = 84; m < 99; m++)
+            if ((perc_scale >> (m % 12)) & 1u)
+                notes[n++] = m;
+        if (!n)
+            break;
+        for (i = 3 + (int)(rndf() * 4.0f); i > 0; i--) {
+            pev_add(t + (uint32_t)(at * AJ_SR), PH_CHIME, mtof((float)notes[(int)(rndf() * (float)n) % n]),
+                    0.12f * (0.5f + 0.5f * rndf()), (rndf() - 0.5f) * 1.2f);
+            at += 0.06f + rndf() * 0.39f;
+        }
+        break;
+    }
+    case AJ_TING:
+        pev_add(t, PH_TING, 0.0f, 0.10f, -0.35f);
+        break;
+    case AJ_DRUM:
+        pev_add(t, PH_DRUM, 0.0f, 0.32f * (0.9f + 0.2f * rndf()), -0.15f);
+        break;
+    case AJ_TAK:
+        pev_add(t, PH_TAK, 0.0f, 0.26f * (0.9f + 0.2f * rndf()), 0.2f);
+        break;
+    case AJ_RAIN:
+        rain.t0 = t;
+        rain.len = (uint32_t)((2.0f + rndf() * 1.2f) * AJ_SR);
+        break;
+    default:
+        break;
+    }
+}
+
+/* once a block: the shaker's next sixteenths, the rainstick's seeds, the hits due */
+static void perc_block(uint32_t n)
+{
+    const uint32_t six = (uint32_t)(60.0f / 84.0f / 4.0f * AJ_SR);
+    int i, j;
+    if (shk.on) {
+        shk.sw += (1.0f - shk.sw) * fm_minf((float)n / (0.6f * AJ_SR), 1.0f);   /* it swells in */
+        while ((int32_t)(shk.next - (s_clock + n)) < 0) {
+            uint32_t q = shk.i & 3u, at = shk.next + (q & 1u ? six * 12u / 100u : 0u);   /* offbeats a touch late */
+            float acc = q == 0 ? 1.0f : q == 2 ? 0.6f : 0.35f;
+            at += (uint32_t)(int32_t)((rndf() - 0.5f) * 0.016f * AJ_SR);              /* +-8 ms, by hand */
+            if (!(q == 3 && rndf() < 0.4f))  /* the last of four now and then left out */
+                pev_add(at, PH_SHAKE, 0.0f, 0.55f * acc * shk.sw * (0.8f + 0.3f * rndf()), 0.25f + 0.1f * rnds());
+            shk.next += six;
+            shk.i++;
+        }
+    }
+    if (rain.len) {                      /* the seeds fall thickest a little before the middle */
+        float u = (float)(s_clock - rain.t0) / (float)rain.len, d, cnt;
+        if (u >= 1.0f) {
+            rain.len = 0;
+        } else {
+            d = u * (1.0f - u) * (1.0f - u) * 6.5f;   /* ~ a beta(2, 2.4), its peak 1 */
+            for (cnt = d * 260.0f * 1.6f * (float)n / AJ_SR + rndf(); cnt >= 1.0f; cnt -= 1.0f)
+                pev_add(s_clock + (uint32_t)(rndf() * (float)n), PH_GRAIN, 2500.0f + rndf() * 4500.0f,
+                        0.5f * 0.35f * (0.2f + 0.8f * rndf()), (rndf() - 0.5f) * 0.6f + 0.1f);
+        }
+    }
+    for (i = 0, j = 0; i < npe; i++) {   /* (a block's resolution: 5.8 ms; loose enough for hands) */
+        if ((int32_t)(pev[i].at - (s_clock + n)) < 0)
+            perc_hit(pev[i].kind, pev[i].f, pev[i].lvl, pev[i].pan);
+        else
+            pev[j++] = pev[i];
+    }
+    npe = j;
+}
+
+AJ_RAM void pv_run(pv_t *v, float *bl, float *br, uint32_t n)
+{
+    uint32_t i;
+    int j, np = v->np;
+    float lo, bp;
+    for (i = 0; i < n; i++) {
+        float x = 0.0f;
+        if (v->glide > 0.0f)
+            v->inc[0] += (v->inc_to - v->inc[0]) * v->glide;
+        for (j = 0; j < np; j++) {
+            v->ph[j] = wrap1(v->ph[j] + v->inc[j]);
+            x += psin01(v->ph[j]) * v->amp[j];
+            v->amp[j] *= v->k[j];
+        }
+        if (v->nz > 0.00001f) {
+            svf(&v->bp, rnds(), v->g, v->kq, &lo, &bp);
+            x += bp * v->kq * v->nz;
+            v->nz *= v->nk;
+        }
+        bl[i] += x * v->gl;
+        br[i] += x * v->gr;
+    }
+    if (v->life > n)
+        v->life -= n;
+    else
+        v->on = 0;
 }
 
 /* ----------------------------------------------------------- the render --- */
@@ -1062,13 +1261,6 @@ void aj_init(void)
     g_space = aj_cfg.space;
     g_tape = aj_cfg.tape;
     g_mel = aj_cfg.mel;
-    for (i = 0; i < 256; i++) {          /* mu-law's decode table (MELLO's) */
-        int u = ~i & 0xFF, sign = u & 0x80, e = (u >> 4) & 7, m = u & 0x0F;
-        int32_t v = (((m << 3) + 0x84) << e) - 0x84;
-        ulaw_dec[i] = (float)(sign ? -v : v) * (1.0f / 32768.0f);
-    }
-    for (i = 0; i < (int)FZ_RING; i++)
-        fz_ring[i] = ulaw_enc(0.0f);
     br_nz_k2 = ramp_k(0.9f, 0.35f, 0.44f);
     br_nz_n2 = (uint32_t)(0.44f * AJ_SR);
 }
@@ -1134,6 +1326,9 @@ static void events(void)
                 br_on(e->note - 12, e->vel, e->id);
             else
                 ep_on(e->note, e->vel, e->voice == AJ_VIBES, 1, e->id, 0.01f, k_atk * 0.4f);   /* melody: quicker */
+        } else if (e->type == EV_PERC) {
+            perc_scale = e->pcs;
+            perc_key(e->id, e->restrike);
         } else if (e->type == EV_HARP) {
             harp_sweep(e->pcs, e->bass, e->vel, e->delay);
         } else if (e->type == EV_MEL_OFF) {
@@ -1153,10 +1348,13 @@ static void events(void)
 static float b_ch[AJ_MAXN], b_vib[AJ_MAXN], b_mel[AJ_MAXN], b_vmel[AJ_MAXN], b_br[AJ_MAXN], b_dr[AJ_MAXN], b_hl[AJ_MAXN],
     b_hr[AJ_MAXN];
 static svf_t hbody[2];
-static float hlp[2];
+static float hlp[2], b_pl[AJ_MAXN], b_pr[AJ_MAXN], plp[4];
+#define PRE_N 1323u                      /* the percussion's room, 30 ms late */
+static float pre_buf[PRE_N];
+static uint32_t pre_w;
 static struct {                          /* what the effects need, worked out once a block */
     float al, ar, bl, br;                /* the tremolo's gains, and their steps */
-    float glp, echog, dry, revg, a_tone, damp, g_drone, g_tape, g_mel, cmp_g, gain, pk;
+    float glp, echog, dry, revg, a_tone, damp, g_drone, g_tape, g_mel, cmp_g, gain, pk, p_dry, p_wet;
     int limited;
 } fx;
 
@@ -1165,7 +1363,7 @@ AJ_RAM void fx_run(int32_t *lr, uint32_t n)
     uint32_t i;
     float al = fx.al, ar = fx.ar, pk = 0.0f, lo, bp, gain_to = fx.gain;
     for (i = 0; i < n; i++) {
-        float x, xm, xb, l, r, d, e, wl, wr, tl, tr, mot;
+        float x, xm, xb, l, r, d, e, wl, wr, tl, tr, mot, pm, pd;
         /* the vibes through their motor: the fans' pulse, 5.5 Hz, 40 % deep (it sets them apart from the pad) */
         motor_ph = wrap1(motor_ph + 5.5f / AJ_SR);
         mot = 1.0f - 0.4f * (0.5f + 0.5f * psin01(motor_ph));
@@ -1204,44 +1402,21 @@ AJ_RAM void fx_run(int32_t *lr, uint32_t n)
         tw = (tw + 1u) & (DL - 1u);
         svf(&tlp[0], l, fx.glp, 1.4142f, &tl, &bp);
         svf(&tlp[1], r, fx.glp, 1.4142f, &tr, &bp);
-        /* the echo (0.52 s, 45 % back, darker each time; breath sends more) */
-        e = echo_tick(0.5f * (tl + tr) * fx.echog + xb * 0.35f, 0.52f, 0.45f, fx.a_tone);
-        /* freeze: what's playing into the last 5 s; the frozen loops back in, to the dry and the room (not the
-         * echo, not the record head) */
-        fz_acc += tl + tr;
-        if (++fz_sub >= FZ_DIV) {
-            uint32_t w = fz_w;
-            fz_ring[w] = ulaw_enc(fz_acc * (0.5f / (float)FZ_DIV));
-            fz_w = w + 1u >= FZ_RING ? 0u : w + 1u;
-            fz_acc = 0.0f;
-            fz_sub = 0;
-        }
-        {
-            int j;
-            for (j = 0; j < 1; j++) {
-                float pos, fr, a, b2, sv;
-                uint32_t ip;
-                if (!fz[j].has)
-                    continue;
-                fz[j].g += (fz[j].gt - fz[j].g) * (fz[j].gt > fz[j].g ? 0.000113f : 0.0000283f);   /* .2 s in, .8 s out */
-                if (fz[j].gt == 0.0f && fz[j].g < 0.0005f) {
-                    fz[j].has = 0;
-                    continue;
-                }
-                pos = fz[j].pos + fz[j].rate;
-                if (pos >= (float)FZ_LEN)
-                    pos -= (float)FZ_LEN;
-                fz[j].pos = pos;
-                ip = (uint32_t)pos;
-                fr = pos - (float)ip;
-                a = ulaw_dec[fz_lay[j][ip]];
-                b2 = ulaw_dec[fz_lay[j][ip + 1u >= FZ_LEN ? 0u : ip + 1u]];
-                sv = (a + (b2 - a) * fr) * fz[j].g;
-                tl += sv * fz[j].gl;
-                tr += sv * fz[j].gr;
-            }
-        }
-        room(0.25f * (tl + tr) + 0.5f * e, 0.93f, fx.damp, &wl, &wr);
+        /* the percussion, set back: softened (6.5 kHz, twice), a little dry, the rest to the echo and, 30 ms late,
+         * the room; SPACE moves it further off */
+        plp[0] += (b_pl[i] - plp[0]) * 0.6f;
+        plp[1] += (b_pr[i] - plp[1]) * 0.6f;
+        plp[2] += (plp[0] - plp[2]) * 0.6f;
+        plp[3] += (plp[1] - plp[3]) * 0.6f;
+        pm = 0.5f * (plp[2] + plp[3]);
+        pd = pre_buf[pre_w];
+        pre_buf[pre_w] = pm;
+        pre_w = pre_w + 1u >= PRE_N ? 0u : pre_w + 1u;
+        /* the echo (0.52 s, 45 % back, darker each time; breath and the percussion send more) */
+        e = echo_tick(0.5f * (tl + tr) * fx.echog + xb * 0.35f + pm * 0.5f, 0.52f, 0.45f, fx.a_tone);
+        room(0.25f * (tl + tr) + 0.5f * e + pd * fx.p_wet, 0.93f, fx.damp, &wl, &wr);
+        tl += plp[2] * fx.p_dry;
+        tr += plp[3] * fx.p_dry;
         l = tl * fx.dry + wl * fx.revg + e;
         r = tr * fx.dry + wr * fx.revg + e;
         /* hiss */
@@ -1317,6 +1492,8 @@ void aj_render(int32_t *lr, uint32_t n, float gain)
     fx.g_tape = g_tape;
     fx.g_mel = g_mel;
     fx.gain = gain;
+    fx.p_dry = 0.5f - 0.3f * g_space;
+    fx.p_wet = 1.2f + 1.4f * g_space;
     fx.cmp_g = cmp_env > 0.2f ? fm_sqrtf(0.2f / cmp_env) : 1.0f;
     fx.limited = 0;
 
@@ -1349,7 +1526,11 @@ void aj_render(int32_t *lr, uint32_t n, float gain)
     g_lp = tanw(520.0f + 260.0f * sin01(drn_lfo));
 
     for (i = 0; i < n; i++)
-        b_ch[i] = b_vib[i] = b_mel[i] = b_vmel[i] = b_br[i] = b_dr[i] = b_hl[i] = b_hr[i] = 0.0f;
+        b_ch[i] = b_vib[i] = b_mel[i] = b_vmel[i] = b_br[i] = b_dr[i] = b_hl[i] = b_hr[i] = b_pl[i] = b_pr[i] = 0.0f;
+    perc_block(n);
+    for (k = 0; k < NPV; k++)
+        if (pv[k].on)
+            PLAT_FAR(pv_run)(&pv[k], b_pl, b_pr, n);
     {   /* the harp's plucks that fall in this block */
         int j = 0, m;
         for (m = 0; m < npl; m++) {
