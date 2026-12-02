@@ -136,7 +136,7 @@ typedef struct {
     uint32_t wait, n, age, minlen, start;
     float ph, inc, mph, minc, tph, tinc;
     float idx, idx_k, tine, tine_k;
-    uint32_t idx_n, tine_n, strike_wait;   /* vibes: the strike holds until the swell is in */
+    uint32_t idx_n, tine_n;
     float env, k;                        /* level, its per-sample factor in this stage */
     float pk, sus, dec_s;
 } ep_t;
@@ -160,7 +160,7 @@ static ep_t *ep_free(void)
     return &ep[pick];
 }
 
-static void ep_on(int note, float vel, int vibes, int mel, int id, float delay_s)
+static void ep_on(int note, float vel, int vibes, int mel, int id, float delay_s, float att)
 {
     ep_t *v = ep_free();
     float f = mtof((float)note), r = vibes ? 3.5f : 1.0f, t;
@@ -171,34 +171,35 @@ static void ep_on(int note, float vel, int vibes, int mel, int id, float delay_s
     v->want_off = 0;
     v->age = 0;
     v->start = ++vclock;
-    v->minlen = (uint32_t)((k_atk + 0.7f) * AJ_SR);
+    v->minlen = (uint32_t)((att + 0.7f) * AJ_SR);
     v->ph = v->mph = v->tph = 0.0f;
     v->inc = f / AJ_SR;
     v->minc = f * r / AJ_SR;
     t = f * (vibes ? 9.2f : 7.0f) / AJ_SR;
     v->tinc = t < 0.45f ? t : 0.0f;      /* past Nyquist: no tine */
     /* the index: the sketch's deviation f x 2.4 (1.1) x vel, down to f x 0.12 over 1.8 s (0.5 s), as a PM index */
-    v->idx = (vibes ? 1.2f : 2.4f * vel / r);   /* vibes: a mallet's strike (tuned on the FM-1; the sketch's 0.31) */
-    v->strike_wait = vibes ? (uint32_t)(k_atk * 0.9f * AJ_SR) : 0u;
+    v->idx = (vibes ? 0.75f : 2.4f * vel / r);   /* vibes: a soft mallet (tuned on the FM-1; the sketch's 0.31) */
     {
         float end = 0.12f / r;
         if (end > v->idx)
             end = v->idx;
-        t = vibes ? 0.45f : 1.8f;
+        t = vibes ? 0.5f : 2.2f;          /* the Rhodes' bark a little longer than the sketch's 1.8 s */
         v->idx_k = ramp_k(v->idx + 1e-6f, end + 1e-6f, t);
         v->idx_n = (uint32_t)(t * AJ_SR);
     }
-    v->tine = vibes ? 0.2f * vel * (1.0f - 0.5f * aj_cfg.bloom)   /* the bar's ping, through BLOOM too */
-                    : 0.09f * vel * (1.0f - aj_cfg.bloom);
+    v->tine = vibes ? 0.12f * vel * (1.0f - 0.5f * aj_cfg.bloom)  /* the bar's ping */
+                    : 0.11f * vel * (1.0f - 0.6f * aj_cfg.bloom); /* BLOOM softens the tine, no longer removes it */
     t = vibes ? 0.35f : 0.3f;
     v->tine_k = ramp_k(1.0f, 0.0001f, t);
     v->tine_n = (uint32_t)(t * AJ_SR);
     v->pk = 0.1f * vel * (vibes ? 2.2f : 1.0f);   /* vibes x 2.2 (+7 dB): it was far under the Rhodes on the FM-1 */
     v->sus = vibes ? 0.12f : 0.3f;
     v->dec_s = vibes ? 4.0f : 5.0f;
-    v->env = 0.0001f;
-    v->k = ramp_k(0.0001f, v->pk, k_atk);
-    v->n = (uint32_t)(k_atk * AJ_SR);
+    /* the attack swells from the key (a capacitor's curve, to 95 % in `att`), not the sketch's exponential ramp,
+     * which is near silent for most of a long BLOOM */
+    v->env = 0.0f;
+    v->k = tau_k(fm_maxf(att, 0.004f) * 0.3333f);
+    v->n = (uint32_t)(att * AJ_SR) + 1u;
 }
 
 static void ep_release(ep_t *v, float s)
@@ -225,12 +226,14 @@ static inline float ep_tick(ep_t *v)
         v->st = ST_ATT;
     }
     v->age++;
-    v->env *= v->k;
+    if (v->st == ST_ATT)
+        v->env += (v->pk - v->env) * v->k;
+    else
+        v->env *= v->k;
     if (v->n && !--v->n) {               /* the stage's end */
         if (v->st == ST_ATT) {
-            v->env = v->pk;
             v->st = ST_DEC;
-            v->k = ramp_k(v->pk, v->pk * v->sus, v->dec_s);
+            v->k = ramp_k(fm_maxf(v->env, 0.0001f), v->pk * v->sus, v->dec_s);
             v->n = (uint32_t)(v->dec_s * AJ_SR);
         } else if (v->st == ST_DEC) {
             v->st = ST_HOLD;
@@ -240,9 +243,7 @@ static inline float ep_tick(ep_t *v)
             return 0.0f;
         }
     }
-    if (v->strike_wait) {
-        v->strike_wait--;
-    } else if (v->idx_n) {
+    if (v->idx_n) {
         v->idx *= v->idx_k;
         v->idx_n--;
     }
@@ -253,10 +254,8 @@ static inline float ep_tick(ep_t *v)
     if (v->tine_n && v->tinc > 0.0f) {
         v->tph = wrap1(v->tph + v->tinc);
         x += psin01(v->tph) * v->tine;
-        if (!v->strike_wait) {
-            v->tine *= v->tine_k;
-            v->tine_n--;
-        }
+        v->tine *= v->tine_k;
+        v->tine_n--;
     }
     return x * v->env;
 }
@@ -284,7 +283,7 @@ static void br_on(int note, float vel, int id)
     int i, pick = 0;
     uint32_t old = 0xFFFFFFFFu;
     br_t *v;
-    float a = 0.12f + k_atk * 0.8f;
+    float a = 0.05f + k_atk * 0.35f;     /* quicker than the sketch's .12 + atk x .8 (tuned on the FM-1) */
     for (i = 0; i < NBR; i++) {
         if (br[i].st == ST_OFF) {
             pick = i;
@@ -318,9 +317,9 @@ static void br_on(int note, float vel, int id)
     v->nz_k = ramp_k(0.0001f, 0.9f, 0.06f);
     v->nz_n = (uint32_t)(0.06f * AJ_SR);
     v->pk = 0.09f * vel;
-    v->env = 0.0001f;
-    v->k = ramp_k(0.0001f, v->pk, a);
-    v->n = (uint32_t)(a * AJ_SR);
+    v->env = 0.0f;                       /* swelling from the key, as the pianos */
+    v->k = tau_k(a * 0.3333f);
+    v->n = (uint32_t)(a * AJ_SR) + 1u;
 }
 
 static void br_release(br_t *v)
@@ -354,11 +353,9 @@ static inline float br_tick(br_t *v, float ratio_step, float k_sus)
     v->age++;
     /* the envelope: up over the attack, then easing to 75 % (setTarget, 1.5 s), or letting go */
     if (v->st == ST_ATT) {
-        v->env *= v->k;
-        if (!--v->n) {
-            v->env = v->pk;
+        v->env += (v->pk - v->env) * v->k;
+        if (!--v->n)
             v->st = ST_HOLD;
-        }
     } else if (v->st == ST_HOLD) {
         v->env += (v->pk * 0.75f - v->env) * k_sus;
     } else if (v->st == ST_REL) {
@@ -434,8 +431,8 @@ static void pad_on(const uint8_t *notes, int n, float s_att)
     }
     p->lp.a = p->lp.b = 0.0f;
     p->st = ST_ATT;
-    p->env = 0.006f;                     /* (the sketch's .0001 against its usual level) */
-    p->k = ramp_k(0.006f, 1.0f, s_att);
+    p->env = 0.0f;                       /* swelling from the key */
+    p->k = tau_k(s_att * 0.3333f);
     p->cnt = (uint32_t)(s_att * AJ_SR);
 }
 static void bass_on(int note, float s_att)
@@ -451,8 +448,8 @@ static void bass_on(int note, float s_att)
     bass[pick].st = ST_ATT;
     bass[pick].ph = 0.0f;
     bass[pick].inc = mtof((float)note) / AJ_SR;
-    bass[pick].env = 0.0001f;
-    bass[pick].k = ramp_k(0.0001f, 0.2f, s_att);
+    bass[pick].env = 0.0f;               /* 0..1, x 0.2 at the output */
+    bass[pick].k = tau_k(s_att * 0.3333f);
     bass[pick].cnt = (uint32_t)(s_att * AJ_SR);
 }
 static void pb_release(uint8_t *st, float *env, float *k, uint32_t *cnt, float s, float floor)
@@ -463,10 +460,13 @@ static void pb_release(uint8_t *st, float *env, float *k, uint32_t *cnt, float s
     *k = ramp_k(fm_maxf(*env, floor), floor, s);
     *cnt = (uint32_t)(s * AJ_SR) + 1u;
 }
-/* a stage that ran out: the attack holds its level, the release ends */
+/* the attack swells toward 1, the release falls; a stage that ran out: the attack holds, the release ends */
 static inline void pb_step(uint8_t *st, float *env, float *k, uint32_t *cnt)
 {
-    *env *= *k;
+    if (*st == ST_ATT)
+        *env += (1.0f - *env) * *k;
+    else
+        *env *= *k;
     if (*cnt && !--*cnt) {
         if (*st == ST_ATT) {
             *st = ST_HOLD;
@@ -674,15 +674,15 @@ static void events(void)
                     ep_release(&ep[i], r);
             for (i = 0; i < NPAD; i++) {
                 pb_release(&pad[i].st, &pad[i].env, &pad[i].k, &pad[i].cnt, rs ? 0.35f : k_rel + 1.0f, 0.006f);
-                pb_release(&bass[i].st, &bass[i].env, &bass[i].k, &bass[i].cnt, r, 0.0001f);
+                pb_release(&bass[i].st, &bass[i].env, &bass[i].k, &bass[i].cnt, r, 0.0005f);
             }
             if (e->type == EV_CHORD) {
                 for (i = 0; i < e->n; i++)
                     ep_on(e->notes[i], e->vel * (0.85f + rndf() * 0.15f), aj_cfg.chord_voice == AJ_VIBES, 0, 0,
-                          0.02f + (float)i * 0.022f);
-                pad_on(e->notes, e->n, 1.2f + k_atk * 1.5f);
+                          0.02f + (float)i * 0.022f, k_atk);
+                pad_on(e->notes, e->n, 1.0f + k_atk);   /* (the sketch's 1.2 + 1.5 atk: too slow at full BLOOM) */
                 if (e->bass >= 0)
-                    bass_on(e->bass, 0.25f + k_atk);
+                    bass_on(e->bass, 0.15f + k_atk * 0.5f);
             }
         } else if (e->type == EV_MEL_ON) {
             for (i = 0; i < NEP; i++)    /* the same key again: the last one lets go */
@@ -694,7 +694,7 @@ static void events(void)
             if (e->voice == AJ_BREATH)
                 br_on(e->note - 12, e->vel, e->id);
             else
-                ep_on(e->note, e->vel, e->voice == AJ_VIBES, 1, e->id, 0.01f);
+                ep_on(e->note, e->vel, e->voice == AJ_VIBES, 1, e->id, 0.01f, k_atk * 0.4f);   /* melody: quicker */
         } else if (e->type == EV_MEL_OFF) {
             for (i = 0; i < NEP; i++)
                 if (ep[i].mel && ep[i].id == e->id && ep[i].st != ST_OFF && ep[i].st != ST_REL)
@@ -799,7 +799,7 @@ void aj_render(int32_t *lr, uint32_t n, float gain)
                 continue;
             b->ph = wrap1(b->ph + b->inc);
             pb_step(&b->st, &b->env, &b->k, &b->cnt);
-            x += (sin01(b->ph) + 0.25f * tri01(b->ph)) * b->env;
+            x += (sin01(b->ph) + 0.25f * tri01(b->ph)) * b->env * 0.2f;
         }
         /* the bus: the sketch's 0.6, the melody at MELODY's level, breath at 0.9 of that */
         /* (tuned on the FM-1, 2026-12-01: chords x 1.6, +4 dB over the sketch; melody x 1.85, -5 dB) */
