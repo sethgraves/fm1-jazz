@@ -132,7 +132,7 @@ static float k_atk, k_rel;               /* atk(): the attack, s; rel(): the rel
 enum { ST_WAIT, ST_ATT, ST_DEC, ST_HOLD, ST_REL, ST_OFF };
 #define NEP 20
 typedef struct {
-    uint8_t st, mel, want_off, id;
+    uint8_t st, mel, want_off, id, vib;
     uint32_t wait, n, age, minlen, start;
     float ph, inc, mph, minc, tph, tinc;
     float idx, idx_k, tine, tine_k;
@@ -167,6 +167,7 @@ static void ep_on(int note, float vel, int vibes, int mel, int id, float delay_s
     v->st = delay_s > 0.0f ? ST_WAIT : ST_ATT;
     v->wait = (uint32_t)(delay_s * AJ_SR);
     v->mel = (uint8_t)mel;
+    v->vib = (uint8_t)vibes;
     v->id = (uint8_t)id;
     v->want_off = 0;
     v->age = 0;
@@ -175,7 +176,7 @@ static void ep_on(int note, float vel, int vibes, int mel, int id, float delay_s
     v->ph = v->mph = v->tph = 0.0f;
     v->inc = f / AJ_SR;
     v->minc = f * r / AJ_SR;
-    t = f * (vibes ? 9.2f : 7.0f) / AJ_SR;
+    t = f * (vibes ? 4.0f : 7.0f) / AJ_SR;   /* vibes: the bar's partial two octaves up; Rhodes: the tine */
     v->tinc = t < 0.45f ? t : 0.0f;      /* past Nyquist: no tine */
     /* the index: the sketch's deviation f x 2.4 (1.1) x vel, down to f x 0.12 over 1.8 s (0.5 s), as a PM index */
     v->idx = (vibes ? 0.35f : 2.4f * vel / r);   /* vibes: a soft mallet, about the sketch's 0.31 */
@@ -187,14 +188,15 @@ static void ep_on(int note, float vel, int vibes, int mel, int id, float delay_s
         v->idx_k = ramp_k(v->idx + 1e-6f, end + 1e-6f, t);
         v->idx_n = (uint32_t)(t * AJ_SR);
     }
-    v->tine = vibes ? 0.04f * vel * (1.0f - 0.5f * aj_cfg.bloom)  /* the bar's ping, faint */
-                    : 0.11f * vel * (1.0f - 0.6f * aj_cfg.bloom); /* BLOOM softens the tine, no longer removes it */
-    t = vibes ? 0.35f : 0.3f;
-    v->tine_k = ramp_k(1.0f, 0.0001f, t);
+    /* vibes: a real bar rings a strong partial at 4x, and it is what carries on a small speaker (the fundamental,
+     * 260..500 Hz, barely does): steady, easing to 40 % over 3 s and staying, not a strike. Rhodes: the tine's ping */
+    v->tine = vibes ? 0.5f * vel : 0.11f * vel * (1.0f - 0.6f * aj_cfg.bloom);
+    t = vibes ? 3.0f : 0.3f;
+    v->tine_k = ramp_k(1.0f, vibes ? 0.4f : 0.0001f, t);
     v->tine_n = (uint32_t)(t * AJ_SR);
     /* vibes: no sting (tuned on the FM-1). The sketch's falls from its peak to 12 %; here it settles to 30 %, as the
      * Rhodes, so it rings as loud as before without jumping out first */
-    v->pk = 0.1f * vel * (vibes ? 1.25f : 1.0f);
+    v->pk = 0.1f * vel * (vibes ? 1.5f : 1.0f);
     v->sus = 0.3f;
     v->dec_s = vibes ? 4.0f : 5.0f;
     /* the attack swells from the key (a capacitor's curve, to 95 % in `att`), not the sketch's exponential ramp,
@@ -255,11 +257,13 @@ static inline float ep_tick(ep_t *v)
     v->mph = wrap1(v->mph + v->minc);
     p = wrap1(v->ph + v->idx * 0.15915494f * psin01(v->mph));
     x = sin01(p);
-    if (v->tine_n && v->tinc > 0.0f) {
+    if (v->tinc > 0.0f && v->tine > 0.00005f) {   /* the partial: fading over its time, then held where it got */
         v->tph = wrap1(v->tph + v->tinc);
         x += psin01(v->tph) * v->tine;
-        v->tine *= v->tine_k;
-        v->tine_n--;
+        if (v->tine_n) {
+            v->tine *= v->tine_k;
+            v->tine_n--;
+        }
     }
     return x * v->env;
 }
@@ -616,7 +620,7 @@ static inline float tape_read(const int16_t *t, float d)
 }
 
 /* ----------------------------------------------------------- the render --- */
-static float trem_ph, wow_ph, g_tlp = 13000.0f, hiss_lp[2], cmp_env, cmp_g = 1.0f, lim_env, gain_now;
+static float motor_ph, trem_ph, wow_ph, g_tlp = 13000.0f, hiss_lp[2], cmp_env, cmp_g = 1.0f, lim_env, gain_now;
 static float g_space, g_tape, g_mel;
 static svf_t tlp[2];
 #define LIM_T 0.89f                      /* the limiter: nothing past -1 dB */
@@ -768,18 +772,29 @@ void aj_render(int32_t *lr, uint32_t n, float gain)
     drone_lfo_hz = tanw(520.0f + 260.0f * sin01(drn_lfo));
 
     for (i = 0; i < n; i++) {
-        float x = 0.0f, xm = 0.0f, xb = 0.0f, l, r, d, e, wl, wr, lo, bp, tl, tr;
+        float x = 0.0f, xm = 0.0f, xb = 0.0f, xv = 0.0f, xvm = 0.0f, l, r, d, e, wl, wr, lo, bp, tl, tr, mot;
         int j;
-        /* the chord's and the melody's electric pianos */
+        /* the chord's and the melody's electric pianos; the vibes through their motor: the fans' pulse, 5.5 Hz,
+         * 40 % deep, which is what sets vibes apart from the pad under them */
         for (k = 0; k < NEP; k++) {
             ep_t *v = &ep[k];
             if (v->st == ST_OFF)
                 continue;
-            if (v->mel)
+            if (v->vib) {
+                if (v->mel)
+                    xvm += ep_tick(v);
+                else
+                    xv += ep_tick(v);
+            } else if (v->mel) {
                 xm += ep_tick(v);
-            else
+            } else {
                 x += ep_tick(v);
+            }
         }
+        motor_ph = wrap1(motor_ph + 5.5f / AJ_SR);
+        mot = 1.0f - 0.4f * (0.5f + 0.5f * psin01(motor_ph));
+        x += xv * mot;
+        xm += xvm * mot;
         for (k = 0; k < NBR; k++)
             if (br[k].st != ST_OFF)
                 xb += br_tick(&br[k], br_step[k], k_sus);
