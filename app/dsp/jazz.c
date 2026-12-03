@@ -33,17 +33,15 @@ AJI float a_abs(float x)
 }
 AJI float a_max(float a, float b) { return a > b ? a : b; }
 AJI float a_clamp(float x, float lo, float hi) { return x < lo ? lo : x > hi ? hi : x; }
-AJI float a_sin_pi(float x)                 /* fastmath.h's fm_sin_pi: sin on [-pi, pi], degree 13 */
+AJI float a_sin_pi(float x)                 /* sin on [-pi, pi]: folded to [-pi/2, pi/2], degree 7; within 6e-7 */
 {
-    float x2 = x * x, p;
-    p = 1.345176048e-10f;
-    p = p * x2 - 2.467706523e-08f;
-    p = p * x2 + 2.752946668e-06f;
-    p = p * x2 - 1.984015614e-04f;
-    p = p * x2 + 8.333310417e-03f;
-    p = p * x2 - 1.666666459e-01f;
-    p = p * x2 + 9.999999946e-01f;
-    return p * x;
+    float x2;
+    if (x > 1.5707963f)
+        x = 3.1415927f - x;
+    else if (x < -1.5707963f)
+        x = -3.1415927f - x;
+    x2 = x * x;
+    return x * (0.999996553f + x2 * (-0.166648053f + x2 * (8.30611944e-3f + x2 * -1.83585008e-4f)));
 }
 static uint32_t rng = 0x2545F491u;
 AJI uint32_t rnd(void)
@@ -782,13 +780,13 @@ AJI float tape_read(const int16_t *t, float d)
 /* The sketch's harpRun(): Karplus-Strong strings (a noise burst, the finger, round a loop that filters itself, the
  * string), here played live and tuned to the cent (the sketch's rounded its loops: up to 20 cents out up high). Each
  * pluck panned by its pitch, low left to high right; then a wooden body (+5 dB at 230 Hz) and 4.2 kHz. */
-#define NSTR 24
+#define NSTR 16
 #define SLEN 512u                        /* the lowest string, G2 (98 Hz): 450 samples round */
 typedef struct {
     int16_t buf[SLEN];
-    float p, rho, gl, gr;                /* the loop's length (samples, less the averager's half); its loss a pass;
+    float p, rho, gl, gr, fr;            /* the loop's length (samples, less the averager's half); its loss a pass;
                                           * the pan's gains */
-    uint32_t w, life;
+    uint32_t w, life, off;               /* off, fr: the loop's length as whole samples back, and the fraction */
     uint8_t on;
 } str_t;
 static str_t str[NSTR];
@@ -821,6 +819,12 @@ static void string_start(int note, float lvl, float pan)
     s = &str[pick];
     f = mtof((float)note + (rndf() - 0.5f) * 0.06f);   /* +-3 cents */
     s->p = fm_minf(AJ_SR / f - 0.5f, (float)SLEN - 4.0f);
+    {   /* reading p back: whole samples off, then fr of the way to the next (worked out once, not each sample) */
+        uint32_t pi = (uint32_t)s->p;
+        float pf = s->p - (float)pi;
+        s->off = pf > 0.0f ? pi + 1u : pi;
+        s->fr = pf > 0.0f ? 1.0f - pf : 0.0f;
+    }
     s->rho = fm_exp2f(fm_log2f(0.001f) / (f * 4.2f));
     n = (uint32_t)s->p + 1u;
     for (i = 0; i < (int)SLEN; i++)
@@ -833,7 +837,7 @@ static void string_start(int note, float lvl, float pan)
     ang = (fm_clampf(pan, -1.0f, 1.0f) + 1.0f) * 0.78539816f;
     s->gl = lvl * 1.6f * fm_cosf(ang) * (1.0f / 16000.0f);
     s->gr = lvl * 1.6f * fm_sinf(ang) * (1.0f / 16000.0f);
-    s->life = (uint32_t)(4.5f * AJ_SR);
+    s->life = (uint32_t)(2.8f * AJ_SR); /* to -40 dB: under the chords, the rest isn't heard */
     s->on = 1;
     aj_plucks++;
 }
@@ -971,22 +975,17 @@ static void harp_sweep(uint16_t pcs, int root, float scale, float delay)
 AJ_RAM void str_run(str_t *s, float *bl, float *br, uint32_t n)
 {
     uint32_t i, w = s->w;
-    const float p = s->p, rho = s->rho * 0.5f, gl = s->gl, gr = s->gr;
+    const uint32_t off = s->off, M = SLEN - 1u;
+    const float fr = s->fr, rho = s->rho * 0.5f, gl = s->gl, gr = s->gr;
     int16_t *b = s->buf;
     for (i = 0; i < n; i++) {
-        float x = (float)w - p, fr, y;
-        int32_t ri;
-        if (x < 1.0f)
-            x += (float)SLEN;
-        ri = (int32_t)x;
-        fr = x - (float)ri;
-        {   /* the loop read at p and p + 1 behind, averaged: the string's own low-pass */
-            float a0 = (float)b[(uint32_t)(ri - 1) & (SLEN - 1u)], a1 = (float)b[(uint32_t)ri & (SLEN - 1u)],
-                  a2 = (float)b[(uint32_t)(ri + 1) & (SLEN - 1u)];
-            y = rho * (a1 + (a2 - a1) * fr + a0 + (a1 - a0) * fr);
-        }
+        /* the loop read p and p + 1 behind, averaged (the string's own low-pass):
+         * (a1 + (a2 - a1) fr) + (a0 + (a1 - a0) fr) = a0 + a1 + (a2 - a0) fr */
+        uint32_t ri = (w - off) & M;
+        float a0 = (float)b[(ri - 1u) & M], a1 = (float)b[ri], a2 = (float)b[(ri + 1u) & M],
+              y = rho * (a0 + a1 + (a2 - a0) * fr);
         b[w] = (int16_t)y;
-        w = (w + 1u) & (SLEN - 1u);
+        w = (w + 1u) & M;
         bl[i] += y * gl;
         br[i] += y * gr;
     }
@@ -1042,6 +1041,16 @@ void aj_shed(void)                       /* the four quietest voices letting go,
             br[i].st = ST_OFF;
             aj_shed_n++;
         }
+    for (n = 0; n < 4; n++) {            /* and the four harp strings nearest their end */
+        int pick = -1;
+        for (i = 0; i < NSTR; i++)
+            if (str[i].on && (pick < 0 || str[i].life < str[pick].life))
+                pick = i;
+        if (pick < 0)
+            break;
+        str[pick].on = 0;
+        aj_shed_n++;
+    }
     for (i = 0; i < NPAD; i++)
         if (pad[i].st == ST_REL && pad[i].env < 0.3f) {
             pad[i].st = ST_OFF;
@@ -1132,12 +1141,12 @@ AJ_RAM void fx_run(int32_t *lr, uint32_t n)
         motor_ph = wrap1(motor_ph + 5.5f / AJ_SR);
         mot = 1.0f - 0.4f * (0.5f + 0.5f * psin01(motor_ph));
         /* the bus: the sketch's 0.6, the melody at MELODY's level, breath at 0.9 of that
-         * (tuned on the FM-1, 2026-12-01: chords x 1.6, +4 dB over the sketch; melody x 1.85, -5 dB) */
+         * (tuned on the FM-1: chords x 1.35, +2.5 dB over the sketch; melody x 1.85, -5 dB; breath x 1.15 of that) */
         x = b_ch[i] + b_vib[i] * mot;
         xm = (b_mel[i] + b_vmel[i] * mot) * fx.g_mel * 1.85f;
-        xb = b_br[i] * fx.g_mel * 1.85f * 0.9f;
+        xb = b_br[i] * fx.g_mel * 1.85f * 1.15f;
         fx.g_drift += fx.s_drift;
-        x = (x * 1.6f + xm + xb + b_dft[i] * fx.g_drift) * 0.6f;   /* Drift: well behind (the sketch's driftBus) */
+        x = (x * 1.35f + xm + xb + b_dft[i] * fx.g_drift) * 0.6f;   /* Drift: well behind (the sketch's driftBus) */
         /* the tremolo, then the drone, before the tape */
         al += fx.bl;
         ar += fx.br;
