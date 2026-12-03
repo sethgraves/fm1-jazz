@@ -1,0 +1,29 @@
+# v3: Drift in the host simulator
+wait 600
+master 3200
+turn K3 20
+wait 30
+expect drift 100
+wav drift.wav
+key 7 down
+wait 30
+key 7 up
+wait 3000
+expect drifting 0
+wait 2000
+expect drifting 1
+wait 40000
+shot drifting.png
+# a key: Drift steps back
+key 16 down
+wait 200
+expect drifting 0
+key 16 up
+wait 3000
+wavstop
+tap SEQ
+wait 30
+expect drift 0
+tap SEQ
+wait 30
+expect drift 100

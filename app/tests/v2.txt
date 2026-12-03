@@ -1,4 +1,4 @@
-# v2: the harp and the hand percussion in the host simulator
+# v2: the harp in the host simulator
 wait 600
 master 3200
 wav v2.wav
@@ -9,45 +9,5 @@ wait 800
 tap ARP
 wait 2600
 expect plucked 1
-# F#4 (key 13) held: the shaker, two bars; let go: it stops
-key 13 down
-wait 2900
-key 13 up
-wait 300
-expect perc12 1
-key 0 down
-wait 30
-key 0 up
-wait 400
-# G#4 (key 15): chimes; A#4 (key 17): finger cymbal
-key 15 down
-wait 30
-key 15 up
-wait 1500
-key 17 down
-wait 30
-key 17 up
-wait 1500
-# C#5 (key 20), F#5 (key 25): the frame drum, low and high (top row: on / off keys)
-key 20 down
-wait 30
-key 20 up
-wait 700
-key 25 down
-wait 30
-key 25 up
-wait 400
-key 25 down
-wait 30
-key 25 up
-wait 700
-key 20 down
-wait 30
-key 20 up
-wait 1200
-# D#5 (key 22): the rainstick
-key 22 down
-wait 30
-key 22 up
-wait 4000
+wait 3000
 wavstop

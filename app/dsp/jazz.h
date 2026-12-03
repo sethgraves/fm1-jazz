@@ -40,10 +40,10 @@ void aj_mel_off(int id);                 /* held at least through its attack: a 
 /* the harp, pedaled to the chord: a sweep over its tones (pcs: a bit per pitch class over root), up or down, loose;
  * scale: its level (1 a gesture, 0.5 Drift's); delay_s: when it starts */
 void aj_harp(uint16_t pcs, int root, float scale, float delay_s);
-/* hand percussion, from the melody side's black keys: a key down (on) or up; the shaker shakes while held. scale:
- * the mood's pitch classes (a bit each), for the chimes */
-enum { AJ_SHAKER, AJ_CHIMES, AJ_TING, AJ_DRUM, AJ_RAIN, AJ_TAK };
-void aj_perc(int kind, int on, uint16_t scale);
+/* Drift: a note of its own (AJ_RHODES or AJ_BREATH) on its bus, starting after delay_s, letting go after dur_s;
+ * the bus's level, gliding there with time constant tau_s (the sketch's driftBus) */
+void aj_drift_note(int note, int voice, float vel, float delay_s, float dur_s);
+void aj_drift_level(float level, float tau_s);
 
 /* for the screen and the tests */
 extern volatile uint8_t aj_voices;       /* voices sounding */
@@ -51,4 +51,3 @@ extern volatile float aj_peak;           /* the output's peak since last read, 0
 extern volatile uint32_t aj_limited;     /* blocks the limiter worked in */
 extern volatile uint32_t aj_shed_n;      /* voices shed for time */
 extern volatile uint32_t aj_plucks;      /* harp strings plucked */
-extern volatile uint32_t aj_perc_hits;   /* percussion struck */

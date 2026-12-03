@@ -8,14 +8,12 @@
  *   F3 .. E4 white   the seven chords of the mood, stacked in thirds; COLOR adds 9ths or 11ths and 13ths, dropping
  *                    any that sits a half step over a chord tone. Rootless above a bass note, each chord in the
  *                    inversion nearest the last. A chord rings until the next (hold is always on).
- *   F4 .. G5 white   single melody notes on the same scale
+ *   F4 .. G5 white   single melody notes on the same scale (black keys: the white key below)
  *   C#4              fade the chord (as PLAY). F#3 a harp sweep
- *   F#4 .. F#5 black hand percussion: F#4 shaker (held), G#4 chimes, A#4 finger cymbal, C#5 frame drum,
- *                    D#5 rainstick, F#5 the drum's slap
  *
  *   PRESETS mood  ALGORITHM key  SELECT color  MASTER volume
- *   K1 BLOOM  K2 SPACE  K3 DRIFT (v3)  K4 HARP (how often);  GLO held: K1 TAPE  K2 HAZE  K3 DRONE  K4 MELODY
- *   PLAY fade  ARP a harp sweep  ENV chord voice  LFO melody voice  OCT-/+ melody octave  SAVE power-on sound  HOME the CPU
+ *   K1 BLOOM  K2 SPACE  K3 DRIFT (how much)  K4 HARP (how often);  GLO held: K1 TAPE  K2 HAZE  K3 DRONE  K4 MELODY
+ *   PLAY fade  ARP a harp sweep  SEQ Drift on / off  ENV chord voice  LFO melody voice  OCT-/+ melody octave  SAVE power-on sound  HOME the CPU
  *
  * The keys: their analog readings (lib/sense.c) at the stock depth, counted at the first reading past it (no wait
  * for a velocity: every key plays at one level), and a key back down within 50 ms of letting go is the same press
@@ -112,7 +110,7 @@ static void midi(uint32_t st, uint32_t d1, uint32_t d2)
     plat_midi_send((st >> 4) | st << 8 | d1 << 16 | d2 << 24, TO_USB);
 }
 
-static void chord_on(int d)
+static void chord_on(int d, float vel)
 {
     chord_t c = chord_for(d);
     int i, b = 36 + c.root;
@@ -127,7 +125,7 @@ static void chord_on(int d)
     play.vn = voice_chord(&c, play.v);
     for (i = 0; i < play.vn; i++)
         notes[i] = (uint8_t)play.v[i];
-    aj_chord(notes, play.vn, b, 0.9f, d == play.deg);
+    aj_chord(notes, play.vn, b, vel, d == play.deg);
     play.bass = b;
     midi(0x90u, (uint32_t)b, 100);
     for (i = 0; i < play.vn; i++)
@@ -277,53 +275,118 @@ static void speak(void)
     ann_tick(plat_ms());
 }
 
-/* the melody side's black keys: hand percussion. F#4 shaker (while held), G#4 chimes, A#4 finger cymbal, C#5 frame
- * drum, D#5 rainstick, F#5 the drum's high slap */
-static int perc_of(int n)
+/* the keys: a press and a let-go each, after the bounce filter */
+/* ------------------------------------------------------------------ drift --- */
+/* The sketch's Drift: 4 s after the hands come off (a chord ringing), the machine plays on its own: soft figures in
+ * the chord voice, Breath notes, now and then a harp sweep, and every so often another chord of the mood (never a
+ * m7b5). Its bus fades in over 8 s, well behind what you play, and out in half a second when you play. DRIFT (K3) how
+ * much; SEQ on and off. */
+static struct {
+    uint32_t last_in, last_change, tick;
+    uint8_t on, saved;
+} drift = {0, 0, 0, 0, 60};
+#define DRIFT_LVL 0.14f                  /* the sketch's sweet spot (its Drift level 50) */
+
+static void touch(void)                  /* a key played: Drift steps back */
 {
-    switch (n) {
-    case 66:
-        return AJ_SHAKER;
-    case 68:
-        return AJ_CHIMES;
-    case 70:
-        return AJ_TING;
-    case 73:
-        return AJ_DRUM;
-    case 75:
-        return AJ_RAIN;
-    case 78:
-        return AJ_TAK;
-    default:
-        return -1;
+    drift.last_in = plat_ms();
+    if (drift.on) {
+        drift.on = 0;
+        aj_drift_level(0.0001f, 0.5f);
+        ui.redraw = 1;
     }
 }
-static uint16_t scale_pcs(void)
+static uint16_t chord_abs(void)          /* the chord's pitch classes, absolute */
 {
     uint16_t m = 0;
-    int i;
-    for (i = 0; i < 7; i++)
-        m |= (uint16_t)(1u << ((set.key + MOODS[set.mood].s[i]) % 12));
+    int x;
+    for (x = 0; x < 12; x++)
+        if ((play.pcs >> x) & 1u)
+            m |= (uint16_t)(1u << ((play.root + x) % 12));
     return m;
 }
-static void perc(int n, int on)
+static void figure(void)                 /* two to four chord tones, stepping one way, loosely */
 {
-    static const uint8_t GM[6] = {82, 84, 81, 64, 70, 63};   /* MIDI out, channel 10: shaker, bell tree, triangle,
-                                                              * low conga, maracas, high conga */
-    int k = perc_of(n);
-    if (k < 0)
+    int pool[24], n = 0, m, i, k, cnt, dir;
+    uint16_t pcs = chord_abs();
+    float t = 0.05f;
+    for (m = 67; m <= 86; m++)
+        if ((pcs >> (m % 12)) & 1u)
+            pool[n++] = m;
+    if (!n)
         return;
-    aj_perc(k, on, scale_pcs());
-    if (on)
-        midi(0x99u, GM[k], 90);
-    else
-        midi(0x89u, GM[k], 0);
+    i = (int)(app_rand() * (float)n) % n;
+    dir = app_rand() < 0.5f ? 1 : -1;
+    cnt = 2 + (int)(app_rand() * 3.0f);
+    for (k = 0; k < cnt && i >= 0 && i < n; k++) {
+        aj_drift_note(pool[i], set.cvoice, 0.32f + app_rand() * 0.2f, t, 2.5f + app_rand() * 1.5f);
+        t += 0.25f + app_rand() * 0.5f;
+        i += dir * (1 + (app_rand() < 0.3f ? 1 : 0));
+    }
+}
+static void breath_note(void)
+{
+    int pool[16], n = 0, m;
+    uint16_t pcs = chord_abs();
+    for (m = 58; m <= 72; m++)
+        if ((pcs >> (m % 12)) & 1u)
+            pool[n++] = m;
+    if (n)
+        aj_drift_note(pool[(int)(app_rand() * (float)n) % n], AJ_BREATH, 0.4f + app_rand() * 0.2f, 0.05f,
+                      2.0f + app_rand() * 2.5f);
+}
+static int next_chord(void)              /* up a fourth or fifth mostly, now and then elsewhere; never a m7b5 */
+{
+    static const int STEP[7] = {3, 4, 1, 6, 5, 3, 4};
+    int tries, d;
+    for (tries = 0; tries < 8; tries++) {
+        chord_t c;
+        d = (play.deg + STEP[(int)(app_rand() * 7.0f) % 7]) % 7;
+        c = chord_for(d);
+        if (!(has_pc(&c, 6) && !has_pc(&c, 7) && has_pc(&c, 3)))
+            return d;
+    }
+    return 0;
+}
+static void drift_tick(void)             /* four times a second */
+{
+    uint32_t now = plat_ms();
+    float d;
+    if (now - drift.tick < 250u)
+        return;
+    drift.tick = now;
+    if ((set.drift == 0 || play.deg < 0) && drift.on) {   /* turned off, or the chord faded: it steps back */
+        drift.on = 0;
+        aj_drift_level(0.0001f, 1.0f);
+        ui.redraw = 1;
+    }
+    if (set.drift == 0 || play.deg < 0 || now - drift.last_in < 4000u)
+        return;
+    if (!drift.on) {
+        drift.on = 1;
+        aj_drift_level(DRIFT_LVL, 2.7f);   /* in over 8 s */
+        ui.redraw = 1;
+    }
+    d = (float)set.drift * 0.01f;
+    if (app_rand() < 0.13f * d)
+        figure();
+    if (set.harp > 0 && now - play.harp_at > 20000u && app_rand() < 0.012f * d * (float)set.harp * 0.01f) {
+        aj_harp(play.pcs, play.root, 0.5f, 0.05f);
+        play.harp_at = now;
+    }
+    if (set.mvoice == AJ_BREATH && app_rand() < 0.045f * d)
+        breath_note();
+    if (now - drift.last_change > 9000u && app_rand() < 0.035f * d) {
+        drift.last_change = now;
+        chord_on(next_chord(), 0.45f);
+        ui.redraw = ui.redraw_keys = 1;
+    }
 }
 
-/* the keys: a press and a let-go each, after the bounce filter */
 static void key_down(uint32_t k)
 {
     int n = 53 + (int)k;
+    touch();
     if (n < 65) {                        /* the chord half */
         if ((0x54Au >> (n % 12)) & 1u) {   /* black: gestures */
             if (n == 61) {
@@ -335,9 +398,8 @@ static void key_down(uint32_t k)
             }
             return;
         }
-        chord_on(WD[n % 12]);
-    } else if ((0x54Au >> (n % 12)) & 1u) {
-        perc(n, 1);
+        drift.last_change = plat_ms();
+        chord_on(WD[n % 12], 0.9f);
     } else {
         mel_on(k);
     }
@@ -345,10 +407,7 @@ static void key_down(uint32_t k)
 }
 static void key_up(uint32_t k)
 {
-    int n = 53 + (int)k;
-    if (n >= 65 && ((0x54Au >> (n % 12)) & 1u))
-        perc(n, 0);
-    else if (n >= 65)
+    if (53 + (int)k >= 65)
         mel_off(k);                      /* chords: hold is always on */
 }
 
@@ -467,8 +526,20 @@ static void input(void)
             harp_now(0.02f);
             app_say("HARP", "");
             break;
-        case B_SEQ:
-            app_say("DRIFT", "COMES IN V3");
+        case B_SEQ:                      /* Drift on and off (K3 keeps how much) */
+            if (set.drift > 0) {
+                drift.saved = set.drift;
+                set.drift = 0;
+                if (drift.on) {
+                    drift.on = 0;
+                    aj_drift_level(0.0001f, 0.5f);
+                }
+                app_say("DRIFT", "OFF");
+            } else {
+                set.drift = drift.saved ? drift.saved : 60;
+                app_say("DRIFT", "ON");
+            }
+            set_dirty = 1;
             break;
         default:
             break;
@@ -526,7 +597,8 @@ static void input(void)
         static const uint8_t DEG_KEY[7] = {7, 9, 11, 0, 2, 4, 6};   /* degree to its white key in the chord half */
         uint32_t keys = ui.held | (play.deg >= 0 ? 1u << DEG_KEY[play.deg] : 0u),
                  b = (ui.glo ? 1u << B_GLO : 0u) | (set_dirty ? 1u << B_SAVE : 0u)
-                     | (set.cvoice == AJ_VIBES ? 1u << B_ENV : 0u) | (set.mvoice != AJ_RHODES ? 1u << B_LFO : 0u);
+                     | (set.cvoice == AJ_VIBES ? 1u << B_ENV : 0u) | (set.mvoice != AJ_RHODES ? 1u << B_LFO : 0u)
+                     | (set.drift ? 1u << B_SEQ : 0u);
         plat_glow(1);
         plat_leds(b, keys);
     }
@@ -576,6 +648,8 @@ static void draw_top(void)
         }
         cv_text((240 - text_w(&FONT_XS, t)) / 2, 76, &FONT_XS, t, C_WHITE);
     }
+    if (drift.on)                        /* the machine playing on its own */
+        cv_text(232 - text_w(&FONT_XS, "DRIFTING"), 0, &FONT_XS, "DRIFTING", C_TEAL);
     cv_blit(0, 30);
     /* the voices and the layer */
     cv_begin(240, 22, C_BLACK);
@@ -656,6 +730,7 @@ void app_frame(void)
     static uint32_t last_msg, last_deg = 99, last_glo;
     uint32_t now = plat_ms();
     input();
+    drift_tick();
     speak();
     if (now > 3000u && plat_cpu_pct() > ui.cpu_peak)
         ui.cpu_peak = plat_cpu_pct();
@@ -712,10 +787,10 @@ int app_expect(const char *what, int *got)
         *got = aj_voices;
     else if (!strcmp(what, "held"))
         *got = (int)ui.held;
-    else if (!strcmp(what, "perc12"))   /* twelve or more hits */
-        *got = aj_perc_hits >= 12u;
-    else if (!strcmp(what, "perc"))
-        *got = (int)aj_perc_hits;
+    else if (!strcmp(what, "drifting"))
+        *got = drift.on;
+    else if (!strcmp(what, "drift"))
+        *got = set.drift;
     else if (!strcmp(what, "plucked"))
         *got = aj_plucks > 0;
     else if (!strcmp(what, "limited"))

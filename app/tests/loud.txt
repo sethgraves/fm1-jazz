@@ -1,6 +1,7 @@
 # The worst case for level and load: MASTER full, 13ths, every layer up, chords and melody stacked
 wait 600
 master 4096
+tap SEQ
 turn SELECT 1
 press GLO
 turn K2 30
