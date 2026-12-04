@@ -16,6 +16,9 @@ volatile aj_cfg_t aj_cfg = {0.35f, 0.60f, 0.35f, 0.45f, 0.30f, 0.70f, AJ_RHODES,
 volatile uint8_t aj_voices;
 volatile float aj_peak;
 volatile uint32_t aj_limited, aj_shed_n, aj_plucks;
+volatile aj_prof_t aj_prof;
+static volatile uint8_t prof_reset;
+void aj_prof_reset(void) { prof_reset = 1; }
 
 /* ------------------------------------------------------------- helpers --- */
 /* What the RAM code (below) uses is always inlined and calls nothing in the flash (plat.h PLAT_RAM_CODE) */
@@ -1224,6 +1227,7 @@ void aj_render(int32_t *lr, uint32_t n, float gain)
     float dt, inv, br_step[NBR], k_scoop, k_sus = tau_k(1.5f), k_hold, t_ang, g_lp;
     int nv = 0;
 
+    uint32_t pt[AP_N], t0 = plat_ticks24();
     if (n > AJ_MAXN) {                   /* (the platform's blocks are APP_BLOCK, 256) */
         aj_render(lr, AJ_MAXN, gain);
         aj_render(lr + 2u * AJ_MAXN, n - AJ_MAXN, gain);
@@ -1313,28 +1317,63 @@ void aj_render(int32_t *lr, uint32_t n, float gain)
         }
         npl = j;
     }
-    for (k = 0; k < NSTR; k++)
-        if (str[k].on)
-            PLAT_FAR(str_run)(&str[k], b_hl, b_hr, n);
+    pt[AP_SETUP] = plat_ticks24();
     for (k = 0; k < NEP; k++) {
         ep_t *v = &ep[k];
         if (v->st != ST_OFF)
             PLAT_FAR(ep_run)(v, v->drift ? b_dft : v->vib ? (v->mel ? b_vmel : b_vib) : (v->mel ? b_mel : b_ch), n);
     }
+    pt[AP_PIANO] = plat_ticks24();
     for (k = 0; k < NBR; k++)
         if (br[k].st != ST_OFF)
             PLAT_FAR(br_run)(&br[k], br[k].drift ? b_dft : b_br, n, br_step[k], k_sus);
+    pt[AP_BREATH] = plat_ticks24();
     for (k = 0; k < NPAD; k++) {
         if (pad[k].st != ST_OFF)
             PLAT_FAR(pad_run)(&pad[k], b_ch, n, g_pad);
         if (bass[k].st != ST_OFF)
             PLAT_FAR(bass_run)(&bass[k], b_ch, n);
     }
+    pt[AP_PADBASS] = plat_ticks24();
+    for (k = 0; k < NSTR; k++)
+        if (str[k].on)
+            PLAT_FAR(str_run)(&str[k], b_hl, b_hr, n);
+    pt[AP_HARP] = plat_ticks24();
     for (k = 0; k < 2; k++)
         if (drn[k].on)
             PLAT_FAR(drone_run)(&drn[k], b_dr, n, g_lp);
+    pt[AP_DRONE] = plat_ticks24();
     PLAT_FAR(fx_run)(lr, n);
+    pt[AP_FX] = plat_ticks24();
     s_clock += n;
+    {   /* the profile: this block's parts, kept if it's the busiest since the last reset */
+        uint32_t tot = (pt[AP_FX] - t0) / PLAT_TICKS_PER_US, j;
+        if (prof_reset) {
+            prof_reset = 0;
+            aj_prof.total = 0;
+        }
+        if (tot > aj_prof.total) {
+            uint32_t prev = t0;
+            uint8_t c = 0;
+            for (j = 0; j < AP_N; j++) {
+                aj_prof.us[j] = (pt[j] - prev) / PLAT_TICKS_PER_US;
+                prev = pt[j];
+            }
+            aj_prof.total = tot;
+            for (j = 0; j < NEP; j++)
+                c += ep[j].st != ST_OFF;
+            aj_prof.pianos = c;
+            for (c = 0, j = 0; j < NBR; j++)
+                c += br[j].st != ST_OFF;
+            aj_prof.breaths = c;
+            for (c = 0, j = 0; j < NPAD; j++)
+                c += pad[j].st != ST_OFF;
+            aj_prof.pads = c;
+            for (c = 0, j = 0; j < NSTR; j++)
+                c += str[j].on;
+            aj_prof.strings = c;
+        }
+    }
 
     for (k = 0; k < NEP; k++)
         nv += ep[k].st != ST_OFF;

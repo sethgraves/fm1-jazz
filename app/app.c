@@ -13,7 +13,7 @@
  *
  *   PRESETS mood  ALGORITHM key  SELECT color  MASTER volume
  *   K1 BLOOM  K2 SPACE  K3 DRIFT (how much)  K4 HARP (how often);  GLO held: K1 TAPE  K2 HAZE  K3 DRONE  K4 MELODY
- *   PLAY fade  ARP a harp sweep  SEQ Drift on / off  ENV chord voice  LFO melody voice  OCT-/+ melody octave  SAVE power-on sound  HOME the CPU
+ *   PLAY fade  ARP a harp sweep  SEQ Drift on / off  ENV chord voice  LFO melody voice  OCT-/+ melody octave  SAVE power-on sound  HOME the meter
  *
  * The keys: their analog readings (lib/sense.c) at the stock depth, counted at the first reading past it (no wait
  * for a velocity: every key plays at one level), and a key back down within 50 ms of letting go is the same press
@@ -216,6 +216,8 @@ static struct {
     uint8_t glo, redraw, redraw_keys;
     uint32_t cpu_peak;
     uint32_t bounces;
+    aj_prof_t stats;                     /* HOME's meter: the busiest block since the last press */
+    uint32_t stats_until, stats_peak, stats_xruns, xruns_at;
 } ui;
 
 static void int_text(int32_t v, char *b)
@@ -509,19 +511,16 @@ static void input(void)
                 app_say("SAVE", "FAILED");
             }
             break;
-        case B_HOME: {
-            char m[8];
-            t[0] = 0;
-            text_cat(t, "CPU ");
-            int_text((int32_t)plat_cpu_pct(), m);
-            text_cat(t, m);
-            text_cat(t, "%  PEAK ");
-            int_text((int32_t)ui.cpu_peak, m);
-            text_cat(t, m);
-            text_cat(t, "%");
-            app_say(t, "");
+        case B_HOME:                     /* the meter: the busiest since the last press, then measuring again */
+            ui.stats = aj_prof;
+            ui.stats_peak = ui.cpu_peak;
+            ui.stats_xruns = plat_xruns() - ui.xruns_at;
+            ui.xruns_at = plat_xruns();
+            ui.cpu_peak = 0;
+            aj_prof_reset();
+            ui.stats_until = now + 8000u;
+            ui.redraw = 1;
             break;
-        }
         case B_ARP:
             harp_now(0.02f);
             app_say("HARP", "");
@@ -628,9 +627,50 @@ static void draw_top(void)
     x = 232 - text_w(&FONT_B, t);
     cv_text(x, 7, &FONT_B, t, C_LAV);
     cv_blit(0, 0);
-    /* the chord, big; its notes */
+    /* the chord, big; its notes (or HOME's meter) */
     cv_begin(240, 96, C_BLACK);
-    if (play.deg >= 0) {
+    if (now < ui.stats_until) {
+        static const char *const PART[AP_N] = {"SETUP", "PIANOS", "BREATH", "PAD+BASS", "HARP", "DRONE", "FX"};
+        char n[12];
+        uint32_t j;
+        int32_t x, y;
+        t[0] = 0;
+        text_cat(t, "CPU ");
+        int_text((int32_t)plat_cpu_pct(), n);
+        text_cat(t, n);
+        text_cat(t, "%  PEAK ");
+        int_text((int32_t)ui.stats_peak, n);
+        text_cat(t, n);
+        text_cat(t, "%  DROPOUTS ");
+        int_text((int32_t)ui.stats_xruns, n);
+        text_cat(t, n);
+        cv_text(6, 2, &FONT_XS, t, ui.stats_xruns ? C_CORAL : C_WHITE);
+        t[0] = 0;
+        text_cat(t, "BUSIEST BLOCK ");
+        int_text((int32_t)(ui.stats.total * 100u / 5805u), n);
+        text_cat(t, n);
+        text_cat(t, "% OF ITS TIME:");
+        cv_text(6, 20, &FONT_XS, t, C_LAV);
+        for (j = 0; j < AP_N; j++) {     /* each part's share (and its voices), two columns of four */
+            const int cnt = j == AP_PIANO ? ui.stats.pianos : j == AP_BREATH ? ui.stats.breaths
+                            : j == AP_PADBASS ? ui.stats.pads : j == AP_HARP ? ui.stats.strings : -1;
+            x = j < 4 ? 6 : 124;
+            y = 38 + (int32_t)(j % 4) * 14;
+            t[0] = 0;
+            text_cat(t, PART[j]);
+            text_cat(t, " ");
+            int_text((int32_t)(ui.stats.us[j] * 100u / 5805u), n);
+            text_cat(t, n);
+            text_cat(t, "%");
+            if (cnt >= 0) {
+                text_cat(t, " (");
+                int_text(cnt, n);
+                text_cat(t, n);
+                text_cat(t, ")");
+            }
+            cv_text(x, y, &FONT_XS, t, C_WHITE);
+        }
+    } else if (play.deg >= 0) {
         const felucca_font_t *f = text_w(&FONT_L, play.name) <= 224 ? &FONT_L : &FONT_M;
         cv_text((240 - text_w(f, play.name)) / 2, 14, f, play.name, C_CORAL);
         cv_text((240 - text_w(&FONT_XS, play.notes)) / 2, 58, &FONT_XS, play.notes, C_LAV);
@@ -740,6 +780,10 @@ void app_frame(void)
     }
     if (ui.glo != last_glo) {
         last_glo = ui.glo;
+        ui.redraw = 1;
+    }
+    if (ui.stats_until && now >= ui.stats_until) {
+        ui.stats_until = 0;
         ui.redraw = 1;
     }
     if (ui.msg_until != last_msg && now >= ui.msg_until) {

@@ -46,3 +46,6 @@ key 19 up
 wait 4000
 wavstop
 expect voices 4
+tap HOME
+wait 100
+shot meter.png

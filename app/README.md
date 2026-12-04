@@ -34,7 +34,7 @@ Pick a mood and a key once. White keys are the scale; C is always home; black ke
 | LFO | melody voice: Rhodes, Vibes or Breath |
 | OCT- / OCT+ | the melody's octave |
 | SAVE | keeps everything as the power-on sound |
-| HOME | shows the CPU load (for testing) |
+| HOME | the meter (for testing): the busiest moment since the last press, what took the time, and any dropouts |
 
 Power-on sound: Silent Way in D, 9ths, Rhodes chords, Breath melody.
 

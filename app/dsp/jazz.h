@@ -51,3 +51,12 @@ extern volatile float aj_peak;           /* the output's peak since last read, 0
 extern volatile uint32_t aj_limited;     /* blocks the limiter worked in */
 extern volatile uint32_t aj_shed_n;      /* voices shed for time */
 extern volatile uint32_t aj_plucks;      /* harp strings plucked */
+/* where the audio interrupt's time goes, at its busiest block since aj_prof_reset: microseconds a part, and the voices
+ * sounding then (the block's budget: 5805 us) */
+enum { AP_SETUP, AP_PIANO, AP_BREATH, AP_PADBASS, AP_HARP, AP_DRONE, AP_FX, AP_N };
+typedef struct {
+    uint32_t us[AP_N], total;
+    uint8_t pianos, breaths, pads, strings;
+} aj_prof_t;
+extern volatile aj_prof_t aj_prof;
+void aj_prof_reset(void);
