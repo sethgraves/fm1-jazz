@@ -1141,12 +1141,13 @@ AJ_RAM void fx_run(int32_t *lr, uint32_t n)
         motor_ph = wrap1(motor_ph + 5.5f / AJ_SR);
         mot = 1.0f - 0.4f * (0.5f + 0.5f * psin01(motor_ph));
         /* the bus: the sketch's 0.6, the melody at MELODY's level, breath at 0.9 of that
-         * (tuned on the FM-1: chords x 1.35, +2.5 dB over the sketch; melody x 1.85, -5 dB; breath x 1.15 of that) */
+         * (tuned on the FM-1: chords x 1.6, +4 dB over the sketch; the pianos' melody x 1.55, -6.3 dB; breath x 2.13,
+         * -3.5 dB) */
         x = b_ch[i] + b_vib[i] * mot;
-        xm = (b_mel[i] + b_vmel[i] * mot) * fx.g_mel * 1.85f;
+        xm = (b_mel[i] + b_vmel[i] * mot) * fx.g_mel * 1.55f;
         xb = b_br[i] * fx.g_mel * 1.85f * 1.15f;
         fx.g_drift += fx.s_drift;
-        x = (x * 1.35f + xm + xb + b_dft[i] * fx.g_drift) * 0.6f;   /* Drift: well behind (the sketch's driftBus) */
+        x = (x * 1.6f + xm + xb + b_dft[i] * fx.g_drift) * 0.6f;   /* Drift: well behind (the sketch's driftBus) */
         /* the tremolo, then the drone, before the tape */
         al += fx.bl;
         ar += fx.br;
