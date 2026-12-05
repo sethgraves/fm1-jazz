@@ -1,13 +1,13 @@
 /* SPDX-License-Identifier: MPL-2.0
  * Copyright (C) 2026 Seth Graves; built on fm1-base by Charles Vestal */
-/* Ambient jazz for the FM-1 (working title): chords on the left hand, melody on the right, every key landing on
+/* JAZZBIENT, ambient jazz for the FM-1: chords on the left hand, melody on the right, every key landing on
  * something that belongs. This header is the app's half of the contract with the platform (device/unity.c,
  * host/plat_host.c). */
 #pragma once
 #include <stdint.h>
 #include "plat.h"
 
-#define APP_NAME "AMBIENT JAZZ"
+#define APP_NAME "JAZZBIENT"
 #define APP_SPLASH_RGB RGB(255, 138, 101)
 #define APP_BLOCK 256u                   /* frames per audio block: 5.8 ms at 44.1 kHz */
 #define APP_TOUCH                        /* the keys' analog readings (lib/touch.h): light, quick presses count */

@@ -1,13 +1,15 @@
 {
   "schema": 1,
-  "id": "jazz",
-  "name": "AMBIENT JAZZ",
+  "id": "jazzbient",
+  "name": "JAZZBIENT",
   "author": "Seth Graves",
   "license": "MPL-2.0",
   "tagline": "An idiot-proof ambient jazz instrument: every key lands on something that belongs.",
-  "description": "Ambient jazz for the FM-1: pick a mood and a key, then chords on the left hand and melody on the right, every key landing on something that belongs. Electric piano, vibes and a Hassell-style breath voice over a pad, bass and drone, with tape, echo and a long room.",
+  "description": "Ambient jazz for the FM-1: pick a mood and a key, then chords on the left hand and melody on the right, every key landing on something that belongs. Rhodes, vibes and a Hassell-style breath voice over a pad, bass and drone, a harp, tape, echo and a long room; when you stop, Drift plays on softly.",
   "tags": ["synth", "ambient"],
+  "install": "https://github.com/sethgraves/fm1-jazz#install",
   "source": "https://github.com/sethgraves/fm1-jazz",
+  "screenshot": "app/docs/img/screen-playing.png",
   "hardware": {
     "models": ["FM-1"],
     "flash": ["856014", "B36014"],

@@ -1,5 +1,5 @@
-# Ambient jazz in the host simulator: python3 base/tools/build.py app --host, then
-#   app/build/host/jazz_host app/tests/basic.txt app/build/host
+# JAZZBIENT in the host simulator: python3 base/tools/build.py app --host, then
+#   app/build/host/jazzbient_host app/tests/basic.txt app/build/host
 wait 600
 expect mood 0
 expect key 2

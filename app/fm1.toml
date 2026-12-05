@@ -1,8 +1,8 @@
-# Ambient jazz's build settings (fm1-base tools/build.py). Working title.
-name = "JAZZ"                  # APP_NAME is in app.h; this names the build's files
+# JAZZBIENT's build settings (fm1-base tools/build.py)
+name = "JAZZBIENT"             # APP_NAME is in app.h; this names the build's files
 id_prefix = "FM-1_58"          # package identity: dev FM-1_5800, releases FM-1_58XXYYZZ
-usb_manufacturer = "AMBIENT JAZZ"
-usb_product = "AMBIENT JAZZ FM-1"
+usb_manufacturer = "JAZZBIENT"
+usb_product = "JAZZBIENT FM-1"
 ble = false                    # no radio
 include = ["dsp"]
 o2 = ["dsp/jazz.c"]            # the engine, at -O2
@@ -13,8 +13,8 @@ repo = "https://github.com/sethgraves/fm1-jazz"
 licence = "MPL-2.0"
 credits = "Built on fm1-base by Charles Vestal and felucca-bsp, from Felucca by Leo Kuroshita (Hugelton Instruments)."
 author = "Seth Graves"
-description = "Ambient jazz for the FM-1: pick a mood and a key, then chords on the left hand and melody on the right, every key landing on something that belongs. Electric piano, vibes and a Hassell-style breath voice over a pad, bass and drone, with tape, echo and a long room."
+description = "Ambient jazz for the FM-1: pick a mood and a key, then chords on the left hand and melody on the right, every key landing on something that belongs. Rhodes, vibes and a Hassell-style breath voice over a pad, bass and drone, a harp, tape, echo and a long room; when you stop, Drift plays on softly."
 tags = ["synth", "ambient"]
-install = ""
+install = "https://github.com/sethgraves/fm1-jazz#install"
 site = ""
-screenshot = "docs/img/screen-playing.png"
+screenshot = "app/docs/img/screen-playing.png"

@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: MPL-2.0
  * Copyright (C) 2026 Seth Graves; built on fm1-base by Charles Vestal */
-/* Ambient jazz for the FM-1: the app. The browser sketch (Ambient Jazz Sketch) is the reference for every choice
+/* JAZZBIENT, ambient jazz for the FM-1: the app. The browser sketch (Ambient Jazz Sketch) is the reference for every choice
  * here; the chord logic is its code, line for line.
  *
  * Pick a mood (a mode) and a key once. White keys are the scale's degrees, C is always home, and black keys never
